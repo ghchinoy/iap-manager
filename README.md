@@ -12,6 +12,7 @@ A standalone, Identity-Aware Proxy (IAP) protected web control plane for delegat
 
 ## Table of Contents
 
+- [Why `iap-manager`?](#why-iap-manager)
 - [Quick Start & Deployment](#quick-start--deployment)
 - [Usage & Core Workflows](#usage--core-workflows)
 - [Access & Delegation Model](#access--delegation-model)
@@ -22,6 +23,25 @@ A standalone, Identity-Aware Proxy (IAP) protected web control plane for delegat
 - [Versioning & Releases (GHCR)](#versioning--releases-ghcr)
 - [Troubleshooting](#troubleshooting)
 - [Contributing](#contributing)
+
+---
+
+## Why `iap-manager`?
+
+**Cloud Run + Native IAP** is the fastest way to put Google authentication in front of an internal app, demo, or partner prototype without writing auth code. The friction starts the moment you need to manage *who* gets in.
+
+Out of the box, adding or removing IAP users (`roles/iap.httpsResourceAccessor`) requires either **Google Cloud Console IAM** or **`gcloud` CLI commands**. That leaves project owners with two bad options:
+
+- **Be the human bottleneck** — every teammate or external partner who needs access has to ping a GCP project admin.
+- **Over-privilege your team** — granting project-wide `roles/iap.admin` exposes *every* Cloud Run service in the project, not just the one app a colleague owns.
+
+On **outside-organization GCP projects**, two extra paper cuts show up immediately: newly IAP-enabled services fail with `"Empty Google Account OAuth client ID(s)/secret(s)"` until a custom OAuth client is attached, and inviting external partners whose corporate email isn't linked to a Google Account returns a cryptic `400 User does not exist` IAM error.
+
+**`iap-manager` solves this with a tiny, self-hosted control plane** (itself protected by IAP):
+
+- **Per-service delegation without Console IAM**: Hand a colleague user-management for *one* Cloud Run service while keeping every other service in the project invisible and untouchable.
+- **Guardrails built in**: Role-pinned to `roles/iap.httpsResourceAccessor` with IAM `etag` concurrency, anti-lockout protection, automatic two-way self-IAP sync, and a persistent audit trail.
+- **Outside-org ready**: Detects missing custom OAuth clients with 1-click Secret Manager attachment, groups internal vs. external domains, and translates raw GCP IAM errors into actionable guidance.
 
 ---
 
