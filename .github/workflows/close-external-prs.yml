@@ -19,7 +19,7 @@ jobs:
       github.actor != 'dependabot[bot]'
     steps:
       - name: Comment and close external PR
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           script: |
             const body = [
