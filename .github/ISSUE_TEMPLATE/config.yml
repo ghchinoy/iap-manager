@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: User Guide & Operations Reference
+    url: https://github.com/ghchinoy/iap-manager/blob/main/docs/USER_GUIDE.md
+    about: Step-by-step UI workflows, outside-org custom OAuth setup, and gcloud commands.
+  - name: Contributing Policy (Issues-Only)
+    url: https://github.com/ghchinoy/iap-manager/blob/main/CONTRIBUTING.md
+    about: How to report bugs or propose improvements in this repository.

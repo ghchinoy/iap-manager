@@ -1,0 +1,55 @@
+name: Bug Report
+description: Report a bug, deployment error, or IAP/OAuth issue in iap-manager
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report an issue! Please redact any real project numbers, personal emails, or secrets before submitting.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: A clear, concise description of the bug.
+      placeholder: When clicking "Attach Project OAuth Client", I received a 400 error...
+    validations:
+      required: true
+  - type: dropdown
+    id: environment
+    attributes:
+      label: GCP Environment Type
+      options:
+        - GCP Project inside a Google Cloud Organization
+        - GCP Project outside a Google Cloud Organization (custom OAuth client)
+        - Local development (`uvicorn` + `vite`)
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version or Image Tag
+      description: Output of `/api/health` or the GHCR tag / commit SHA you deployed.
+      placeholder: v0.1.1 / ghcr.io/ghchinoy/iap-manager:latest
+    validations:
+      required: false
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      description: Exact commands or UI clicks that trigger the issue.
+      placeholder: |
+        1. Deploy with `PROJECT=... ./deploy.sh`
+        2. Enroll service `...`
+        3. Click `...`
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs or Error Output (Sanitized)
+      description: Paste any sanitized UI error banner or Cloud Run log lines.
+      render: shell
+    validations:
+      required: false

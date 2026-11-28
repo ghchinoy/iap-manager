@@ -245,12 +245,11 @@ Projects outside a Google Cloud Organization require a custom OAuth client attac
 
 ## Contributing
 
-Contributions are welcome!
+This repository follows an **Issues-Only contribution policy** and does not accept unsolicited external pull requests (see [`CONTRIBUTING.md`](CONTRIBUTING.md)).
 
-1. **Open an issue first** for major feature changes or architectural proposals so we can align on scope.
-2. **Fork and branch** from `main` using descriptive branch names (e.g., `fix/oauth-banner` or `feat/bulk-export`).
-3. **Verify locally** before opening a pull request — CI enforces all checks in `make verify` (Ruff, Mypy, Pytest, `npm audit`, TypeScript build, and lockstep version parity).
-4. **Open a pull request** referencing the related issue and summarizing your verification steps.
+- **Bug Reports**: Open a [Bug Report](https://github.com/ghchinoy/iap-manager/issues/new?template=bug_report.yml) with your GCP environment type (in-org vs. outside-org), reproduction steps, and sanitized error output.
+- **Feature Requests**: Open a [Feature Request](https://github.com/ghchinoy/iap-manager/issues/new?template=feature_request.yml) describing the problem and desired behavior.
+- **Forking**: Licensed under Apache 2.0 — you are always welcome to fork and customize it for your own organization.
 
 ---
 

@@ -1,0 +1,31 @@
+name: Feature Request
+description: Suggest a new capability, deployment option, or UX improvement
+title: "[Feature]: "
+labels: ["enhancement", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Note: This repository uses an **Issues-Only** workflow (unsolicited external PRs are not accepted). Describe the problem and desired behavior below so it can be triaged!
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What workflow or pain point does this address?
+      placeholder: Managing IAP across multiple Cloud Run regions currently requires...
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe how you envision this working (UI, API, or `deploy.sh`).
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives or Workarounds Considered
+      description: Any workarounds you currently use or alternative designs to consider.
+    validations:
+      required: false

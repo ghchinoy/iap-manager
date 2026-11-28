@@ -97,3 +97,11 @@ This enforces all CI gates in one pass:
    - Never commit real personal, colleague, or customer email addresses, internal GCP project IDs/numbers, private Cloud Run URLs, or local workstation paths (`/Users/...`, `/usr/local/google/...`).
    - Always use RFC 2606 safe placeholders (`admin@example.com`, `manager@example.com`, `external.user@partner.example`, `your-gcp-project-id`, `123456789012`).
    - Keep `.serena/`, `.beads/`, and `.dolt/` in both `.gitignore` and `.gcloudignore`.
+
+---
+
+## 6. Governance & Dependency Automation
+
+- **Issues-Only Contribution Policy**: Unsolicited external PRs are automatically closed by `.github/workflows/close-external-prs.yml` with a polite redirect to Issues and `CONTRIBUTING.md`. Allowlisted actors are `OWNER`, `MEMBER`, `COLLABORATOR`, and `dependabot[bot]`.
+- **Dependabot (`.github/dependabot.yml`)**: Runs weekly across `pip`, `npm` (`/frontend`), `docker`, and `github-actions`, grouping minor/patch updates and holding `semver-major` jumps (aligning with the P0/P1/P2 triage rubric). Always run `make verify` before merging Dependabot PRs.
+- **GitHub Security Protections**: Dependabot Vulnerability Alerts, Dependabot Security Updates, Secret Scanning, and Push Protection are enabled on the repository.

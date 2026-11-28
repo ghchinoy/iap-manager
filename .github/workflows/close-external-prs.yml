@@ -1,0 +1,45 @@
+name: Close External PRs (Issues-Only Policy)
+
+on:
+  pull_request_target:
+    types: [opened]
+
+permissions:
+  pull-requests: write
+
+jobs:
+  gate-external-pr:
+    name: Enforce Issues-Only Policy
+    runs-on: ubuntu-latest
+    # Allow repository owner, org members, collaborators, and Dependabot.
+    if: >-
+      github.event.pull_request.author_association != 'OWNER' &&
+      github.event.pull_request.author_association != 'MEMBER' &&
+      github.event.pull_request.author_association != 'COLLABORATOR' &&
+      github.actor != 'dependabot[bot]'
+    steps:
+      - name: Comment and close external PR
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const body = [
+              'Thank you for your interest in `iap-manager`!',
+              '',
+              'This repository currently follows an **Issues-Only contribution policy** and does not accept unsolicited external pull requests (see [`CONTRIBUTING.md`](https://github.com/ghchinoy/iap-manager/blob/main/CONTRIBUTING.md)).',
+              '',
+              'Please [open an issue](https://github.com/ghchinoy/iap-manager/issues/new/choose) describing the bug or enhancement (feel free to reference your fork or snippet there) so it can be triaged.',
+            ].join('\n');
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body,
+            });
+
+            await github.rest.pulls.update({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: context.issue.number,
+              state: 'closed',
+            });
