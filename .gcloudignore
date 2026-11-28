@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+**/__pycache__/
+*.pyc
+data/
+.git/
+.gitignore
+.pytest_cache/
+node_modules/
+frontend/node_modules/
+frontend/dist/
+.DS_Store
+.serena/
+.beads/
+.dolt/

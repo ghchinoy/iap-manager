@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: Backend (Ruff, Mypy, Pytest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Install dependencies and linters
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt ruff mypy types-requests
+
+      - name: Check lockstep version parity
+        run: make check-version
+
+      - name: Ruff lint
+        run: ruff check backend/
+
+      - name: Mypy type check
+        run: mypy backend/
+
+      - name: Pytest
+        run: pytest -v
+
+  frontend:
+    name: Frontend (Audit, Typecheck, Build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.23.4"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        working-directory: frontend
+        run: npm ci --no-audit --no-fund
+
+      - name: Security audit
+        working-directory: frontend
+        run: npm audit --audit-level=moderate
+
+      - name: Typecheck & build
+        working-directory: frontend
+        run: npm run build

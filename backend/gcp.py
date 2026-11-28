@@ -1,0 +1,451 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Google Cloud Run v2 & Identity-Aware Proxy (IAP) v1 API client."""
+
+from __future__ import annotations
+
+import base64
+import logging
+import re
+from dataclasses import dataclass
+from typing import Any
+
+import google.auth
+from google.auth.transport.requests import AuthorizedSession
+
+from .config import get_settings
+
+log = logging.getLogger(__name__)
+
+IAP_ACCESSOR_ROLE = "roles/iap.httpsResourceAccessor"
+_EMAIL_RE = re.compile(r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$")
+_USER_NOT_EXIST_RE = re.compile(
+    r"User\s+([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})\s+does not exist\.?",
+    re.IGNORECASE,
+)
+_GROUP_NOT_EXIST_RE = re.compile(
+    r"Group\s+([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})\s+does not exist\.?",
+    re.IGNORECASE,
+)
+
+
+class IapPolicyError(RuntimeError):
+  """Raised when an IAP IAM policy read/write fails, carrying HTTP status metadata."""
+
+  def __init__(self, message: str, status_code: int = 502):
+    super().__init__(message)
+    self.status_code = status_code
+
+
+def format_iap_policy_error(service_name: str, raw_error: str) -> tuple[int, str]:
+  """Translate raw GCP IAM/IAP error payloads into human-readable explanations."""
+  user_match = _USER_NOT_EXIST_RE.search(raw_error)
+  if user_match:
+    missing_email = user_match.group(1)
+    return (
+        400,
+        (
+            f"Cannot grant IAP access on '{service_name}': '{missing_email}' is not a "
+            f"registered Google Account (GCP IAM returned: \"User {missing_email} does not exist.\"). "
+            "Google Cloud Identity-Aware Proxy requires every user email to be backed by a "
+            "Google Account (Google Workspace, Cloud Identity, Gmail, or a corporate email "
+            "linked to a Google Account). To use this work email, ask the user to link it "
+            "to a Google Account (no Gmail address required) at "
+            "https://accounts.google.com/SignUpWithoutGmail — or provide an existing "
+            "Google-linked email address."
+        ),
+    )
+
+  group_match = _GROUP_NOT_EXIST_RE.search(raw_error)
+  if group_match:
+    missing_group = group_match.group(1)
+    return (
+        400,
+        (
+            f"Cannot grant IAP access on '{service_name}': '{missing_group}' is not a "
+            f"recognized Google Group (GCP IAM returned: \"Group {missing_group} does not exist.\"). "
+            "Google Cloud IAP requires group principals to be valid Google Groups in "
+            "Google Workspace / Cloud Identity or groups.google.com."
+        ),
+    )
+
+  return (502, f"Failed to update IAP policy for '{service_name}': {raw_error}")
+
+
+@dataclass(frozen=True)
+class CloudRunServiceInfo:
+  name: str
+  region: str
+  uri: str
+  iap_enabled: bool
+  last_modifier: str
+  update_time: str
+  description: str = ""
+  custom_domains: tuple[str, ...] = ()
+
+
+def _session() -> AuthorizedSession:
+  credentials, _ = google.auth.default(
+      scopes=["https://www.googleapis.com/auth/cloud-platform"]
+  )
+  return AuthorizedSession(credentials)
+
+
+def normalize_iam_member(raw: str) -> str:
+  """Normalize 'alice@google.com' -> 'user:alice@google.com' and validate domain."""
+  settings = get_settings()
+  token = raw.strip()
+  if not token:
+    raise ValueError("Member cannot be blank.")
+
+  if ":" in token:
+    prefix, address = token.split(":", 1)
+    prefix = prefix.strip().lower()
+    address = address.strip().lower()
+  else:
+    prefix = "user"
+    address = token.lower()
+
+  if prefix not in ("user", "group"):
+    raise ValueError(
+        f"Unsupported principal type '{prefix}:'. Only 'user:' and 'group:' are allowed."
+    )
+  if not _EMAIL_RE.match(address):
+    raise ValueError(f"Invalid email address: '{address}'.")
+
+  domain = address.split("@", 1)[1]
+  if settings.allowed_domains and domain not in settings.allowed_domains:
+    allowed = ", ".join(sorted(settings.allowed_domains))
+    raise ValueError(
+        f"Domain '@{domain}' is not permitted. Allowed domains: {allowed}."
+    )
+  return f"{prefix}:{address}"
+
+
+def _fetch_domain_mappings(
+    sess: AuthorizedSession, project: str, region: str
+) -> dict[str, list[str]]:
+  """Fetch Cloud Run custom DomainMappings for the region, keyed by service name."""
+  by_service: dict[str, list[str]] = {}
+  dm_url = (
+      f"https://{region}-run.googleapis.com/apis/domains.cloudrun.com/v1"
+      f"/namespaces/{project}/domainmappings"
+  )
+  try:
+    resp = sess.get(dm_url, timeout=15)
+    if resp.status_code == 200:
+      for item in resp.json().get("items", []):
+        domain = (item.get("metadata") or {}).get("name", "").strip()
+        route = (
+            (item.get("spec") or {}).get("routeName")
+            or (item.get("status") or {}).get("mappedRouteName")
+            or ""
+        ).strip()
+        if domain and route:
+          full_url = domain if domain.startswith("http") else f"https://{domain}"
+          by_service.setdefault(route, []).append(full_url)
+  except Exception as exc:  # noqa: BLE001 — best-effort custom domain enrichment
+    log.warning("Could not fetch Cloud Run domain mappings: %s", exc)
+  return by_service
+
+
+def list_project_cloud_run_services(
+    project: str | None = None, region: str | None = None
+) -> list[CloudRunServiceInfo]:
+  """Query Cloud Run Admin API v2 for all services in the project/region."""
+  settings = get_settings()
+  proj = project or settings.project
+  reg = region or settings.region
+  url = f"https://run.googleapis.com/v2/projects/{proj}/locations/{reg}/services"
+
+  sess = _session()
+  domains_by_svc = _fetch_domain_mappings(sess, proj, reg)
+  out: list[CloudRunServiceInfo] = []
+  page_token = ""
+  while True:
+    params: dict[str, Any] = {"pageSize": 100}
+    if page_token:
+      params["pageToken"] = page_token
+    resp = sess.get(url, params=params, timeout=20)
+    if resp.status_code != 200:
+      raise RuntimeError(
+          f"Cloud Run API error ({resp.status_code}): {resp.text[:300]}"
+      )
+    payload = resp.json()
+    for item in payload.get("services", []):
+      full_name = item.get("name", "")
+      short_name = full_name.rsplit("/", 1)[-1]
+      annotations = item.get("annotations") or {}
+      iap_flag = (
+          annotations.get("run.googleapis.com/iap-enabled") == "true"
+          or bool(item.get("iapEnabled"))
+      )
+      # Combine custom domains from DomainMappings API and any non-.run.app URLs on the service
+      mapped_domains = list(domains_by_svc.get(short_name, []))
+      for u in item.get("urls", []) or []:
+        if u and not u.rstrip("/").endswith(".run.app") and u not in mapped_domains:
+          mapped_domains.append(u)
+
+      out.append(
+          CloudRunServiceInfo(
+              name=short_name,
+              region=reg,
+              uri=item.get("uri", ""),
+              iap_enabled=iap_flag,
+              last_modifier=item.get("lastModifier", ""),
+              update_time=item.get("updateTime", ""),
+              description=item.get("description", ""),
+              custom_domains=tuple(sorted(set(mapped_domains))),
+          )
+      )
+    page_token = payload.get("nextPageToken", "")
+    if not page_token:
+      break
+
+  return sorted(out, key=lambda s: s.name)
+
+
+def _iap_resource_url(
+    project_number: str, region: str, service_name: str, method: str
+) -> str:
+  return (
+      f"https://iap.googleapis.com/v1/projects/{project_number}"
+      f"/iap_web/cloud_run-{region}/services/{service_name}:{method}"
+  )
+
+
+def get_iap_accessors(
+    service_name: str, region: str | None = None
+) -> dict[str, Any]:
+  """Fetch current roles/iap.httpsResourceAccessor members for a Cloud Run service."""
+  settings = get_settings()
+  reg = region or settings.region
+  url = _iap_resource_url(
+      settings.project_number, reg, service_name, "getIamPolicy"
+  )
+  sess = _session()
+  resp = sess.post(url, json={}, timeout=20)
+  if resp.status_code != 200:
+    raise RuntimeError(
+        f"IAP getIamPolicy failed for {service_name} ({resp.status_code}): {resp.text[:300]}"
+    )
+  policy = resp.json()
+  members: list[str] = []
+  other_roles: list[dict[str, Any]] = []
+  for binding in policy.get("bindings", []):
+    if binding.get("role") == IAP_ACCESSOR_ROLE and not binding.get("condition"):
+      members.extend(binding.get("members", []))
+    else:
+      other_roles.append(binding)
+
+  return {
+      "members": sorted(set(members)),
+      "etag": policy.get("etag", ""),
+      "raw_policy": policy,
+  }
+
+
+def mutate_iap_accessors(
+    service_name: str,
+    region: str | None = None,
+    add_members: list[str] | None = None,
+    remove_members: list[str] | None = None,
+) -> list[str]:
+  """Atomically add/remove members on roles/iap.httpsResourceAccessor for a service.
+
+  Strictly preserves all other role bindings (such as roles/iap.admin) and passes
+  the policy etag so concurrent changes cannot clobber each other.
+  """
+  settings = get_settings()
+  reg = region or settings.region
+  sess = _session()
+
+  get_url = _iap_resource_url(
+      settings.project_number, reg, service_name, "getIamPolicy"
+  )
+  resp = sess.post(get_url, json={}, timeout=20)
+  if resp.status_code != 200:
+    raise RuntimeError(
+        f"IAP getIamPolicy failed for {service_name} ({resp.status_code}): {resp.text[:300]}"
+    )
+  policy = resp.json()
+  bindings: list[dict[str, Any]] = list(policy.get("bindings", []))
+
+  target_binding: dict[str, Any] | None = None
+  for b in bindings:
+    if b.get("role") == IAP_ACCESSOR_ROLE and not b.get("condition"):
+      target_binding = b
+      break
+
+  if target_binding is None:
+    target_binding = {"role": IAP_ACCESSOR_ROLE, "members": []}
+    bindings.append(target_binding)
+
+  current_set = set(target_binding.get("members", []))
+  for m in add_members or []:
+    current_set.add(m)
+  for m in remove_members or []:
+    current_set.discard(m)
+
+  updated_members = sorted(current_set)
+  target_binding["members"] = updated_members
+  # Remove empty binding if no members remain
+  policy["bindings"] = [b for b in bindings if b.get("members")]
+  policy["version"] = max(int(policy.get("version", 1)), 1)
+
+  set_url = _iap_resource_url(
+      settings.project_number, reg, service_name, "setIamPolicy"
+  )
+  set_resp = sess.post(set_url, json={"policy": policy}, timeout=20)
+  if set_resp.status_code != 200:
+    raise RuntimeError(
+        f"IAP setIamPolicy failed for {service_name} ({set_resp.status_code}): {set_resp.text[:300]}"
+    )
+  return updated_members
+
+
+def _iap_resource_name(
+    project_number: str,
+    region: str | None = None,
+    service_name: str | None = None,
+) -> str:
+  base = f"projects/{project_number}"
+  if region and service_name:
+    return f"{base}/iap_web/cloud_run-{region}/services/{service_name}"
+  if region:
+    return f"{base}/iap_web/cloud_run-{region}"
+  return base
+
+
+def _iap_settings_url(
+    project_number: str,
+    region: str | None = None,
+    service_name: str | None = None,
+) -> str:
+  return f"https://iap.googleapis.com/v1/{_iap_resource_name(project_number, region, service_name)}:iapSettings"
+
+
+def get_iap_oauth_status(
+    service_name: str, region: str | None = None
+) -> dict[str, Any]:
+  """Inspect IAP OAuth client settings across service, region, and project scopes."""
+  settings = get_settings()
+  reg = region or settings.region
+  if not settings.project_number:
+    return {"configured": False, "client_id": "", "scope": "unknown"}
+
+  sess = _session()
+  scopes = [
+      ("service", _iap_settings_url(settings.project_number, reg, service_name)),
+      ("region", _iap_settings_url(settings.project_number, reg)),
+      ("project", _iap_settings_url(settings.project_number)),
+  ]
+  any_ok = False
+  for scope_name, url in scopes:
+    try:
+      resp = sess.get(url, timeout=15)
+      if resp.status_code == 200:
+        any_ok = True
+        data = resp.json()
+        oauth = (data.get("accessSettings") or {}).get("oauthSettings") or {}
+        client_id = str(oauth.get("clientId") or "").strip()
+        if client_id:
+          return {
+              "configured": True,
+              "client_id": client_id,
+              "scope": scope_name,
+          }
+    except Exception as exc:  # noqa: BLE001 — best-effort IAP OAuth settings check
+      log.warning("Could not read IAP settings at %s scope: %s", scope_name, exc)
+
+  return {
+      "configured": False,
+      "client_id": "",
+      "scope": "none" if any_ok else "unknown",
+  }
+
+
+def read_secret_latest(secret_name: str, project: str | None = None) -> str:
+  """Read the latest version of a Secret Manager secret via REST API."""
+  settings = get_settings()
+  proj = project or settings.project
+  url = (
+      f"https://secretmanager.googleapis.com/v1/projects/{proj}"
+      f"/secrets/{secret_name}/versions/latest:access"
+  )
+  sess = _session()
+  resp = sess.get(url, timeout=15)
+  if resp.status_code != 200:
+    raise RuntimeError(
+        f"Secret Manager access failed for '{secret_name}' ({resp.status_code}): {resp.text[:200]}"
+    )
+  encoded = (resp.json().get("payload") or {}).get("data", "")
+  return base64.b64decode(encoded).decode("utf-8").strip()
+
+
+def set_iap_oauth_client(
+    service_name: str,
+    client_id: str,
+    client_secret: str,
+    region: str | None = None,
+) -> dict[str, Any]:
+  """Attach a custom OAuth client ID and secret to a Cloud Run service's IAP settings."""
+  settings = get_settings()
+  reg = region or settings.region
+  resource_name = _iap_resource_name(settings.project_number, reg, service_name)
+  url = f"https://iap.googleapis.com/v1/{resource_name}:iapSettings"
+  sess = _session()
+
+  # Preserve any existing IAP settings via GET-merge-PATCH without updateMask
+  # (Cloud IAP v1 rejects updateMask for oauthSettings on Cloud Run services).
+  existing: dict[str, Any] = {}
+  get_resp = sess.get(url, timeout=15)
+  if get_resp.status_code == 200:
+    existing = get_resp.json()
+
+  access_settings = dict(existing.get("accessSettings") or {})
+  oauth_settings = dict(access_settings.get("oauthSettings") or {})
+  oauth_settings.pop("clientSecretSha256", None)
+  oauth_settings["clientId"] = client_id.strip()
+  oauth_settings["clientSecret"] = client_secret.strip()
+  access_settings["oauthSettings"] = oauth_settings
+
+  payload: dict[str, Any] = {
+      **existing,
+      "name": resource_name,
+      "accessSettings": access_settings,
+  }
+  resp = sess.patch(url, json=payload, timeout=20)
+  if resp.status_code != 200:
+    log.error(
+        "IAP updateIapSettings failed for %s (%s): %s",
+        service_name,
+        resp.status_code,
+        resp.text[:300],
+    )
+    raise RuntimeError(
+        f"IAP updateIapSettings failed for {service_name} ({resp.status_code}): {resp.text[:300]}"
+    )
+  oauth = (resp.json().get("accessSettings") or {}).get("oauthSettings") or {}
+  log.info(
+      "Updated IAP OAuth settings for %s (client_id=%s)",
+      service_name,
+      oauth.get("clientId") or client_id.strip(),
+  )
+  return {
+      "configured": True,
+      "client_id": str(oauth.get("clientId") or client_id.strip()),
+      "scope": "service",
+  }

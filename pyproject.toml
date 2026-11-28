@@ -1,0 +1,23 @@
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["backend/tests"]
+
+[tool.ruff]
+target-version = "py313"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "BLE", "S"]
+# B008: FastAPI Depends(...) in route parameter defaults is an intentional framework idiom.
+# E501: Allow long human-readable error messages and URLs.
+ignore = ["B008", "E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"backend/tests/*" = ["S101", "S105"]
+
+[tool.mypy]
+python_version = "3.13"
+
+[[tool.mypy.overrides]]
+module = ["google.cloud.*"]
+ignore_missing_imports = true

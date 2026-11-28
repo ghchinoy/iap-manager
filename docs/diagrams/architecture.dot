@@ -1,0 +1,91 @@
+digraph Architecture {
+  graph [
+    rankdir=LR,
+    bgcolor="#FAF9F6",
+    pad="0.45",
+    nodesep="0.45",
+    ranksep="0.85",
+    fontname="Helvetica Neue, Helvetica, Arial, sans-serif",
+    fontsize=12,
+    splines=polyline
+  ];
+  node [
+    shape=box,
+    style="rounded,filled",
+    fontname="Helvetica Neue, Helvetica, Arial, sans-serif",
+    fontsize=11,
+    penwidth=1.4,
+    margin="0.22,0.14"
+  ];
+  edge [
+    fontname="Helvetica Neue, Helvetica, Arial, sans-serif",
+    fontsize=9.5,
+    color="#64748B",
+    fontcolor="#334155",
+    penwidth=1.3,
+    arrowsize=0.8
+  ];
+
+  Browser [
+    label=<<b>Browser</b><br/><font point-size="9.5" color="#475569">Super Admin / Service Manager</font>>,
+    fillcolor="#FFFFFF",
+    color="#94A3B8"
+  ];
+
+  IAP [
+    label=<<b>Cloud Run Native IAP</b><br/><font point-size="9.5" color="#1E40AF">Google Edge Auth &amp; OAuth</font>>,
+    fillcolor="#EFF6FF",
+    color="#3B82F6"
+  ];
+
+  App [
+    label=<<b>iap-manager</b><br/><font point-size="9.5" color="#0F766E">FastAPI Backend + React SPA</font>>,
+    fillcolor="#F0FDFA",
+    color="#0D9488",
+    penwidth=1.8
+  ];
+
+  subgraph cluster_gcp {
+    label=<<b>Google Cloud Platform APIs &amp; State</b>>;
+    labelloc="t";
+    labeljust="l";
+    style="rounded,dashed";
+    color="#CBD5E1";
+    bgcolor="#F8FAFC";
+    fontcolor="#475569";
+    fontsize=10.5;
+    margin=16;
+
+    RunAPI [
+      label=<<b>Cloud Run v2 API</b><br/><font point-size="9.5" color="#475569">Discover Services &amp; URLs</font>>,
+      fillcolor="#FFFFFF",
+      color="#6366F1"
+    ];
+
+    DomainsAPI [
+      label=<<b>DomainMappings v1 API</b><br/><font point-size="9.5" color="#475569">Custom Domain Resolution</font>>,
+      fillcolor="#FFFFFF",
+      color="#6366F1"
+    ];
+
+    IAPAPI [
+      label=<<b>Cloud IAP v1 IAM API</b><br/><font point-size="9.5" color="#92400E">roles/iap.httpsResourceAccessor</font>>,
+      fillcolor="#FFFBEB",
+      color="#D97706"
+    ];
+
+    GCS [
+      label=<<b>Cloud Storage</b><br/><font point-size="9.5" color="#475569">gs://&lt;bucket&gt;/state.json</font>>,
+      shape=cylinder,
+      fillcolor="#F5F3FF",
+      color="#7C3AED"
+    ];
+  }
+
+  Browser -> IAP [label="  HTTPS +\n  IAP Cookie  "];
+  IAP -> App [label="  X-Goog-Authenticated-\n  User-Email  "];
+  App -> RunAPI [label="  List Services  "];
+  App -> DomainsAPI [label="  Read Domains  "];
+  App -> IAPAPI [label="  getIamPolicy /\n  setIamPolicy (etag)  "];
+  App -> GCS [label="  Enrolled Services\n  & Audit Trail  "];
+}

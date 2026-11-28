@@ -1,0 +1,81 @@
+name: Release & Publish GHCR
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  release:
+    name: Verify, Publish GHCR Image & GitHub Release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify tag matches lockstep VERSION
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          FILE_VER="$(cat VERSION)"
+          if [[ "$TAG_VER" != "$FILE_VER" ]]; then
+            echo "ERROR: Git tag ${GITHUB_REF_NAME} does not match VERSION (${FILE_VER})" >&2
+            exit 1
+          fi
+          make check-version
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/iap-manager
+          flavor: |
+            latest=auto
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=${{ github.ref_name }}
+          labels: |
+            org.opencontainers.image.title=Cloud Run IAP Access Manager
+            org.opencontainers.image.description=Delegated Identity-Aware Proxy access control plane for Google Cloud Run services
+            org.opencontainers.image.licenses=Apache-2.0
+
+      - name: Build and push container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          body: |
+            ### Container Image (GHCR)
+
+            ```bash
+            docker pull ghcr.io/${{ github.repository_owner }}/iap-manager:${{ github.ref_name }}
+            ```
+
+            Deploy directly to Cloud Run without building from source:
+
+            ```bash
+            PROJECT=<your-gcp-project> ./deploy.sh --image ghcr.io/${{ github.repository_owner }}/iap-manager:${{ github.ref_name }}
+            ```
