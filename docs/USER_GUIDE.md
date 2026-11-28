@@ -167,8 +167,9 @@ PROJECT="<your-gcp-project-id>" ./deploy.sh --skip-setup
 ### Redeploy from a Prebuilt GHCR Release Image
 ```bash
 PROJECT="<your-gcp-project-id>" \
-./deploy.sh --skip-setup --image ghcr.io/ghchinoy/iap-manager:v0.1.0
+./deploy.sh --skip-setup --image ghcr.io/ghchinoy/iap-manager:latest
 ```
+*(Or pin a specific tag from [Releases](https://github.com/ghchinoy/iap-manager/releases), e.g. `:v0.1.1`.)*
 
 ### Inspect or Back Up the State JSON
 All enrolled services, delegated managers, and audit logs live in a single JSON file in GCS:

@@ -57,8 +57,10 @@ INTERNAL_DOMAIN="example.com" \
 
 ```bash
 PROJECT=<your-gcp-project-id> \
-./deploy.sh --image ghcr.io/ghchinoy/iap-manager:v0.1.0
+./deploy.sh --image ghcr.io/ghchinoy/iap-manager:latest
 ```
+
+*(For reproducible production pins, replace `:latest` with any release tag from [Releases](https://github.com/ghchinoy/iap-manager/releases), e.g. `:v0.1.1`.)*
 
 ### Outside-Organization GCP Projects (Custom OAuth Client)
 
@@ -101,7 +103,7 @@ To verify a running instance from the terminal (locally or via `gcloud run servi
 
 ```bash
 curl -sS http://127.0.0.1:8080/api/health
-# {"status":"ok","version":"0.1.0"}
+# {"status":"ok","version":"..."}
 ```
 
 For complete instructions, see [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md).
