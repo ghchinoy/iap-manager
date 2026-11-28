@@ -20,50 +20,63 @@ from dataclasses import dataclass
 
 from fastapi import Header, HTTPException
 
-from .config import get_settings
+from backend import config
 
 _IAP_PREFIX = "accounts.google.com:"
 
 
 @dataclass(frozen=True)
 class Caller:
-  email: str            # Effective email (may be impersonated if real caller is super admin)
-  real_email: str       # Actual authenticated IAP identity
-  is_super_admin: bool  # Effective super-admin status
-  real_super_admin: bool
+    """Resolved authenticated caller identity and effective privilege flags."""
+
+    email: str  # Effective email (may be impersonated if real caller is super admin)
+    real_email: str  # Actual authenticated IAP identity
+    is_super_admin: bool  # Effective super-admin status
+    real_super_admin: bool
 
 
 def resolve_raw_email(raw_header: str | None) -> str:
-  settings = get_settings()
-  value = (raw_header or "").strip()
-  if value.lower().startswith(_IAP_PREFIX):
-    value = value[len(_IAP_PREFIX):].strip()
-  if value:
-    return value.lower()
-  if settings.require_iap:
-    raise HTTPException(
-        status_code=401,
-        detail="Missing IAP identity header (X-Goog-Authenticated-User-Email).",
-    )
-  return settings.dev_email
+    """Extract and normalize an email address from the IAP identity header.
+
+    Args:
+        raw_header: Raw ``X-Goog-Authenticated-User-Email`` header value.
+
+    Returns:
+        Lowercase email address for the caller.
+
+    Raises:
+        HTTPException: With status 401 when IAP is required and header is missing.
+    """
+    settings = config.get_settings()
+    value = (raw_header or "").strip()
+    if value.lower().startswith(_IAP_PREFIX):
+        value = value[len(_IAP_PREFIX) :].strip()
+    if value:
+        return value.lower()
+    if settings.require_iap:
+        raise HTTPException(
+            status_code=401,
+            detail="Missing IAP identity header (X-Goog-Authenticated-User-Email).",
+        )
+    return settings.dev_email
 
 
 def current_caller(
     x_goog_authenticated_user_email: str | None = Header(default=None),
     x_impersonate_user: str | None = Header(default=None),
 ) -> Caller:
-  """Resolve the caller and support safe 'Preview as user' for Super Admins."""
-  settings = get_settings()
-  real_email = resolve_raw_email(x_goog_authenticated_user_email)
-  real_super = settings.is_super_admin(real_email)
+    """Resolve the caller and support safe 'Preview as user' for Super Admins."""
+    settings = config.get_settings()
+    real_email = resolve_raw_email(x_goog_authenticated_user_email)
+    real_super = settings.is_super_admin(real_email)
 
-  effective_email = real_email
-  if real_super and x_impersonate_user and x_impersonate_user.strip():
-    effective_email = x_impersonate_user.strip().lower()
+    effective_email = real_email
+    if real_super and x_impersonate_user and x_impersonate_user.strip():
+        effective_email = x_impersonate_user.strip().lower()
 
-  return Caller(
-      email=effective_email,
-      real_email=real_email,
-      is_super_admin=settings.is_super_admin(effective_email),
-      real_super_admin=real_super,
-  )
+    return Caller(
+        email=effective_email,
+        real_email=real_email,
+        is_super_admin=settings.is_super_admin(effective_email),
+        real_super_admin=real_super,
+    )

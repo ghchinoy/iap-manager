@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-11-28
+
+### Changed
+- Adopted strict Google & modern Python readability standards across `backend/`: absolute package imports (`TID252`), Google-style docstrings (`D`), `http.HTTPStatus` constants, 4-space `ruff format`, and `mypy --strict` enforcement in `Makefile` and CI.
+- Updated `README.md` with CI/release/license badges, copy-pasteable `git clone` and local Super Admin dev env vars, `/api/health` example, and contribution workflow.
+
+### Removed
+- Removed unused `IapPolicyError` class in `backend/gcp.py`.
+
 ## [0.1.0] - 2026-11-28
 
 _Initial public release._
@@ -27,5 +36,6 @@ _Initial public release._
 - Hardened multi-stage `Dockerfile` with OS package security upgrades (`apt-get upgrade -y`), deterministic `npm ci` builds, non-root runtime user, and separated development test dependencies (`requirements-dev.txt`).
 - Excluded local agent and issue-tracker state directories from `.gitignore` and `.gcloudignore`.
 
-[Unreleased]: https://github.com/ghchinoy/iap-manager/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/ghchinoy/iap-manager/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/ghchinoy/iap-manager/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/ghchinoy/iap-manager/releases/tag/v0.1.0

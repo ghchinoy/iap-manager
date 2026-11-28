@@ -42,6 +42,7 @@ diagrams:
 
 verify: check-version
 	uvx ruff check backend/
+	uvx ruff format --check backend/
 	uvx --python 3.13 --with-requirements requirements-dev.txt --with types-requests mypy backend/
 	uv run --python 3.13 --with-requirements requirements-dev.txt pytest -v
 	npm --prefix frontend audit --audit-level=moderate

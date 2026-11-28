@@ -32,8 +32,10 @@ jobs:
       - name: Check lockstep version parity
         run: make check-version
 
-      - name: Ruff lint
-        run: ruff check backend/
+      - name: Ruff lint & format check
+        run: |
+          ruff check backend/
+          ruff format --check backend/
 
       - name: Mypy type check
         run: mypy backend/

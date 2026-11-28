@@ -16,6 +16,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -23,293 +27,311 @@ from backend import config, gcp, main
 
 
 @pytest.fixture(autouse=True)
-def isolated_env(tmp_path, monkeypatch):
-  monkeypatch.setenv("IAP_MANAGER_DATA_DIR", str(tmp_path))
-  monkeypatch.setenv("IAP_MANAGER_BUCKET", "")
-  monkeypatch.setenv("IAP_MANAGER_SUPER_ADMINS", "admin@example.com")
-  monkeypatch.setenv("IAP_MANAGER_INTERNAL_DOMAIN", "example.com")
-  config.get_settings.cache_clear()
+def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("IAP_MANAGER_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("IAP_MANAGER_BUCKET", "")
+    monkeypatch.setenv("IAP_MANAGER_SUPER_ADMINS", "admin@example.com")
+    monkeypatch.setenv("IAP_MANAGER_INTERNAL_DOMAIN", "example.com")
+    config.get_settings.cache_clear()
 
-  # Mock GCP API calls so tests run offline and fast
-  fake_policies: dict[str, set[str]] = {
-      "demo-app": {
-          "user:admin@example.com",
-          "user:manager@example.com",
-      },
-      "analytics-app": {
-          "user:admin@example.com",
-      },
-  }
-
-  def fake_list_services(project=None, region=None):
-    return [
-        gcp.CloudRunServiceInfo(
-            name="demo-app",
-            region="us-central1",
-            uri="https://demo-app-123456789012.us-central1.run.app",
-            iap_enabled=True,
-            last_modifier="admin@example.com",
-            update_time="2026-09-24T19:43:52Z",
-        ),
-        gcp.CloudRunServiceInfo(
-            name="analytics-app",
-            region="us-central1",
-            uri="https://analytics-app-123456789012.us-central1.run.app",
-            iap_enabled=True,
-            last_modifier="admin@example.com",
-            update_time="2026-09-19T23:43:29Z",
-        ),
-    ]
-
-  def fake_get_accessors(service_name, region=None):
-    return {
-        "members": sorted(fake_policies.get(service_name, set())),
-        "etag": "etag-1",
-        "raw_policy": {},
+    # Mock GCP API calls so tests run offline and fast
+    fake_policies: dict[str, set[str]] = {
+        "demo-app": {
+            "user:admin@example.com",
+            "user:manager@example.com",
+        },
+        "analytics-app": {
+            "user:admin@example.com",
+        },
     }
 
-  def fake_mutate_accessors(
-      service_name, region=None, add_members=None, remove_members=None
-  ):
-    members = fake_policies.setdefault(service_name, set())
-    for m in add_members or []:
-      members.add(m)
-    for m in remove_members or []:
-      members.discard(m)
-    return sorted(members)
+    def fake_list_services(
+        project: str | None = None, region: str | None = None
+    ) -> list[gcp.CloudRunServiceInfo]:
+        del project, region
+        return [
+            gcp.CloudRunServiceInfo(
+                name="demo-app",
+                region="us-central1",
+                uri="https://demo-app-123456789012.us-central1.run.app",
+                iap_enabled=True,
+                last_modifier="admin@example.com",
+                update_time="2026-09-24T19:43:52Z",
+            ),
+            gcp.CloudRunServiceInfo(
+                name="analytics-app",
+                region="us-central1",
+                uri="https://analytics-app-123456789012.us-central1.run.app",
+                iap_enabled=True,
+                last_modifier="admin@example.com",
+                update_time="2026-09-19T23:43:29Z",
+            ),
+        ]
 
-  monkeypatch.setattr(gcp, "list_project_cloud_run_services", fake_list_services)
-  monkeypatch.setattr(gcp, "get_iap_accessors", fake_get_accessors)
-  monkeypatch.setattr(gcp, "mutate_iap_accessors", fake_mutate_accessors)
-  monkeypatch.setattr(
-      gcp,
-      "get_iap_oauth_status",
-      lambda service_name, region=None: {
-          "configured": False,
-          "client_id": "",
-          "scope": "none",
-      },
-  )
+    def fake_get_accessors(service_name: str, region: str | None = None) -> dict[str, Any]:
+        del region
+        return {
+            "members": sorted(fake_policies.get(service_name, set())),
+            "etag": "etag-1",
+            "raw_policy": {},
+        }
+
+    def fake_mutate_accessors(
+        service_name: str,
+        region: str | None = None,
+        add_members: Sequence[str] | None = None,
+        remove_members: Sequence[str] | None = None,
+    ) -> list[str]:
+        del region
+        members = fake_policies.setdefault(service_name, set())
+        for m in add_members or ():
+            members.add(m)
+        for m in remove_members or ():
+            members.discard(m)
+        return sorted(members)
+
+    def fake_oauth_status(service_name: str, region: str | None = None) -> dict[str, Any]:
+        del service_name, region
+        return {
+            "configured": False,
+            "client_id": "",
+            "scope": "none",
+        }
+
+    monkeypatch.setattr(gcp, "list_project_cloud_run_services", fake_list_services)
+    monkeypatch.setattr(gcp, "get_iap_accessors", fake_get_accessors)
+    monkeypatch.setattr(gcp, "mutate_iap_accessors", fake_mutate_accessors)
+    monkeypatch.setattr(gcp, "get_iap_oauth_status", fake_oauth_status)
 
 
 def _as(email: str) -> dict[str, str]:
-  return {"X-Goog-Authenticated-User-Email": f"accounts.google.com:{email}"}
+    return {"X-Goog-Authenticated-User-Email": f"accounts.google.com:{email}"}
 
 
 def _enroll_demo_app(client: TestClient) -> None:
-  res = client.post(
-      "/api/services",
-      json={
-          "name": "demo-app",
-          "region": "us-central1",
-          "description": "Demo Application",
-          "managers": ["manager@example.com"],
-      },
-      headers=_as("admin@example.com"),
-  )
-  assert res.status_code == 200
+    res = client.post(
+        "/api/services",
+        json={
+            "name": "demo-app",
+            "region": "us-central1",
+            "description": "Demo Application",
+            "managers": ["manager@example.com"],
+        },
+        headers=_as("admin@example.com"),
+    )
+    assert res.status_code == 200
 
 
-def test_fresh_state_is_empty_until_super_admin_enrolls_service():
-  client = TestClient(main.app)
+def test_fresh_state_is_empty_until_super_admin_enrolls_service() -> None:
+    client = TestClient(main.app)
 
-  # Fresh deployment starts with an empty catalog
-  assert client.get("/api/me", headers=_as("admin@example.com")).json()["managed_services"] == []
-  assert (
-      client.get("/api/me", headers=_as("manager@example.com")).json()["managed_services"]
-      == []
-  )
-
-  # Super Admin enrolls demo-app with manager@example.com as Service Manager
-  _enroll_demo_app(client)
-
-  # manager@example.com is a Service Manager for demo-app, NOT a Super Admin
-  res_mgr = client.get("/api/me", headers=_as("manager@example.com")).json()
-  assert res_mgr["is_super_admin"] is False
-  assert res_mgr["managed_services"] == ["demo-app"]
-
-  # admin@example.com is Super Admin
-  res_admin = client.get("/api/me", headers=_as("admin@example.com")).json()
-  assert res_admin["is_super_admin"] is True
-  assert "demo-app" in res_admin["managed_services"]
-
-
-def test_only_super_admin_can_enroll_new_services_and_managers_cannot_see_them_by_default():
-  client = TestClient(main.app)
-  _enroll_demo_app(client)
-
-  # Service Manager cannot browse project catalog or enroll analytics-app
-  assert (
-      client.get(
-          "/api/catalog/cloud-run", headers=_as("manager@example.com")
-      ).status_code
-      == 403
-  )
-  assert (
-      client.post(
-          "/api/services",
-          json={"name": "analytics-app", "managers": []},
-          headers=_as("manager@example.com"),
-      ).status_code
-      == 403
-  )
-
-  # Super Admin enrolls analytics-app with no extra managers
-  enroll = client.post(
-      "/api/services",
-      json={"name": "analytics-app", "managers": []},
-      headers=_as("admin@example.com"),
-  )
-  assert enroll.status_code == 200
-
-  # Super Admin sees both services; Service Manager STILL only sees demo-app
-  admin_svcs = [
-      s["name"]
-      for s in client.get("/api/services", headers=_as("admin@example.com")).json()[
-          "services"
-      ]
-  ]
-  mgr_svcs = [
-      s["name"]
-      for s in client.get(
-          "/api/services", headers=_as("manager@example.com")
-      ).json()["services"]
-  ]
-  assert admin_svcs == ["analytics-app", "demo-app"]
-  assert mgr_svcs == ["demo-app"]
-
-  # Service Manager gets 403 if trying to access or mutate analytics-app
-  assert (
-      client.get(
-          "/api/services/analytics-app/access",
-          headers=_as("manager@example.com"),
-      ).status_code
-      == 403
-  )
-
-
-def test_service_manager_can_add_and_remove_users_with_anti_lockout():
-  client = TestClient(main.app)
-  _enroll_demo_app(client)
-
-  # Service Manager adds alice@example.com to demo-app
-  add_res = client.post(
-      "/api/services/demo-app/access/add",
-      json={"members": ["alice@example.com"]},
-      headers=_as("manager@example.com"),
-  )
-  assert add_res.status_code == 200
-  assert "user:alice@example.com" in add_res.json()["members"]
-
-  # Service Manager cannot remove Super Admin or themselves
-  lockout_res = client.post(
-      "/api/services/demo-app/access/remove",
-      json={"members": ["admin@example.com"]},
-      headers=_as("manager@example.com"),
-  )
-  assert lockout_res.status_code == 400
-
-  # Service Manager CAN remove alice@example.com
-  rem_res = client.post(
-      "/api/services/demo-app/access/remove",
-      json={"members": ["alice@example.com"]},
-      headers=_as("manager@example.com"),
-  )
-  assert rem_res.status_code == 200
-  assert "user:alice@example.com" not in rem_res.json()["members"]
-
-
-def test_unregistered_external_email_returns_human_readable_400_explanation(monkeypatch):
-  client = TestClient(main.app)
-  _enroll_demo_app(client)
-
-  def fake_mutate_failing(
-      service_name, region=None, add_members=None, remove_members=None
-  ):
-    raise RuntimeError(
-        'IAP setIamPolicy failed for demo-app (400): '
-        '{ "error": { "code": 400, "message": "User external.user@partner.example does not exist.", '
-        '"status": "INVALID_ARGUMENT" } }'
+    # Fresh deployment starts with an empty catalog
+    assert client.get("/api/me", headers=_as("admin@example.com")).json()["managed_services"] == []
+    assert (
+        client.get("/api/me", headers=_as("manager@example.com")).json()["managed_services"] == []
     )
 
-  monkeypatch.setattr(gcp, "mutate_iap_accessors", fake_mutate_failing)
+    # Super Admin enrolls demo-app with manager@example.com as Service Manager
+    _enroll_demo_app(client)
 
-  res = client.post(
-      "/api/services/demo-app/access/add",
-      json={"members": ["external.user@partner.example"]},
-      headers=_as("manager@example.com"),
-  )
-  assert res.status_code == 400
-  detail = res.json()["detail"]
-  assert "external.user@partner.example" in detail
-  assert "not a registered Google Account" in detail
-  assert "https://accounts.google.com/SignUpWithoutGmail" in detail
+    # manager@example.com is a Service Manager for demo-app, NOT a Super Admin
+    res_mgr = client.get("/api/me", headers=_as("manager@example.com")).json()
+    assert res_mgr["is_super_admin"] is False
+    assert res_mgr["managed_services"] == ["demo-app"]
+
+    # admin@example.com is Super Admin
+    res_admin = client.get("/api/me", headers=_as("admin@example.com")).json()
+    assert res_admin["is_super_admin"] is True
+    assert "demo-app" in res_admin["managed_services"]
 
 
-def test_oauth_diagnostics_and_super_admin_attachment(monkeypatch):
-  client = TestClient(main.app)
-  _enroll_demo_app(client)
+def test_only_super_admin_can_enroll_new_services_and_managers_cannot_see_them_by_default() -> None:
+    client = TestClient(main.app)
+    _enroll_demo_app(client)
 
-  # Access response includes unconfigured oauth_status
-  access = client.get(
-      "/api/services/demo-app/access",
-      headers=_as("admin@example.com"),
-  )
-  assert access.status_code == 200
-  assert access.json()["oauth_status"] == {
-      "configured": False,
-      "client_id": "",
-      "scope": "none",
-  }
+    # Service Manager cannot browse project catalog or enroll analytics-app
+    assert (
+        client.get("/api/catalog/cloud-run", headers=_as("manager@example.com")).status_code == 403
+    )
+    assert (
+        client.post(
+            "/api/services",
+            json={"name": "analytics-app", "managers": []},
+            headers=_as("manager@example.com"),
+        ).status_code
+        == 403
+    )
 
-  # Service Manager cannot attach an OAuth client (403)
-  forbidden = client.post(
-      "/api/services/demo-app/oauth",
-      json={"client_id": "123.apps.googleusercontent.com", "client_secret": "GOCSPX-secret"},
-      headers=_as("manager@example.com"),
-  )
-  assert forbidden.status_code == 403
+    # Super Admin enrolls analytics-app with no extra managers
+    enroll = client.post(
+        "/api/services",
+        json={"name": "analytics-app", "managers": []},
+        headers=_as("admin@example.com"),
+    )
+    assert enroll.status_code == 200
 
-  # Super Admin attaches via write-only manual entry (secret never stored in audit)
-  attached: dict[str, str] = {}
+    # Super Admin sees both services; Service Manager STILL only sees demo-app
+    admin_svcs = [
+        s["name"]
+        for s in client.get("/api/services", headers=_as("admin@example.com")).json()["services"]
+    ]
+    mgr_svcs = [
+        s["name"]
+        for s in client.get("/api/services", headers=_as("manager@example.com")).json()["services"]
+    ]
+    assert admin_svcs == ["analytics-app", "demo-app"]
+    assert mgr_svcs == ["demo-app"]
 
-  def fake_set_oauth(service_name, client_id, client_secret, region=None):
-    attached["client_id"] = client_id
-    attached["client_secret"] = client_secret
-    return {"configured": True, "client_id": client_id, "scope": "service"}
+    # Service Manager gets 403 if trying to access or mutate analytics-app
+    assert (
+        client.get(
+            "/api/services/analytics-app/access",
+            headers=_as("manager@example.com"),
+        ).status_code
+        == 403
+    )
 
-  monkeypatch.setattr(gcp, "set_iap_oauth_client", fake_set_oauth)
 
-  res = client.post(
-      "/api/services/demo-app/oauth",
-      json={"client_id": "123.apps.googleusercontent.com", "client_secret": "GOCSPX-super-secret"},
-      headers=_as("admin@example.com"),
-  )
-  assert res.status_code == 200
-  assert res.json()["oauth_status"]["configured"] is True
-  assert attached["client_secret"] == "GOCSPX-super-secret"
+def test_service_manager_can_add_and_remove_users_with_anti_lockout() -> None:
+    client = TestClient(main.app)
+    _enroll_demo_app(client)
 
-  # Audit log records client_id but NEVER the secret
-  audit_entries = client.get("/api/audit", headers=_as("admin@example.com")).json()["entries"]
-  oauth_entry = next(e for e in audit_entries if e["action"] == "CONFIGURE_OAUTH")
-  assert oauth_entry["target"] == "123.apps.googleusercontent.com"
-  assert "GOCSPX-super-secret" not in str(oauth_entry)
+    # Service Manager adds alice@example.com to demo-app
+    add_res = client.post(
+        "/api/services/demo-app/access/add",
+        json={"members": ["alice@example.com"]},
+        headers=_as("manager@example.com"),
+    )
+    assert add_res.status_code == 200
+    assert "user:alice@example.com" in add_res.json()["members"]
 
-  # Super Admin 1-click attach via Secret Manager
-  monkeypatch.setenv("IAP_MANAGER_OAUTH_CLIENT_ID_SECRET", "my-cid-secret")
-  monkeypatch.setenv("IAP_MANAGER_OAUTH_CLIENT_SECRET_SECRET", "my-csec-secret")
-  config.get_settings.cache_clear()
-  monkeypatch.setattr(
-      gcp,
-      "read_secret_latest",
-      lambda name, project=None: "sm-client-id" if name == "my-cid-secret" else "sm-secret-val",
-  )
+    # Service Manager cannot remove Super Admin or themselves
+    lockout_res = client.post(
+        "/api/services/demo-app/access/remove",
+        json={"members": ["admin@example.com"]},
+        headers=_as("manager@example.com"),
+    )
+    assert lockout_res.status_code == 400
 
-  res_sm = client.post(
-      "/api/services/demo-app/oauth",
-      json={"use_project_secrets": True},
-      headers=_as("admin@example.com"),
-  )
-  assert res_sm.status_code == 200
-  assert res_sm.json()["oauth_status"]["client_id"] == "sm-client-id"
-  assert attached["client_secret"] == "sm-secret-val"
+    # Service Manager CAN remove alice@example.com
+    rem_res = client.post(
+        "/api/services/demo-app/access/remove",
+        json={"members": ["alice@example.com"]},
+        headers=_as("manager@example.com"),
+    )
+    assert rem_res.status_code == 200
+    assert "user:alice@example.com" not in rem_res.json()["members"]
+
+
+def test_unregistered_external_email_returns_human_readable_400_explanation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = TestClient(main.app)
+    _enroll_demo_app(client)
+
+    def fake_mutate_failing(
+        service_name: str,
+        region: str | None = None,
+        add_members: Sequence[str] | None = None,
+        remove_members: Sequence[str] | None = None,
+    ) -> list[str]:
+        del service_name, region, add_members, remove_members
+        raise RuntimeError(
+            "IAP setIamPolicy failed for demo-app (400): "
+            '{ "error": { "code": 400, "message": "User external.user@partner.example does not exist.", '
+            '"status": "INVALID_ARGUMENT" } }'
+        )
+
+    monkeypatch.setattr(gcp, "mutate_iap_accessors", fake_mutate_failing)
+
+    res = client.post(
+        "/api/services/demo-app/access/add",
+        json={"members": ["external.user@partner.example"]},
+        headers=_as("manager@example.com"),
+    )
+    assert res.status_code == 400
+    detail = res.json()["detail"]
+    assert "external.user@partner.example" in detail
+    assert "not a registered Google Account" in detail
+    assert "https://accounts.google.com/SignUpWithoutGmail" in detail
+
+
+def test_oauth_diagnostics_and_super_admin_attachment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = TestClient(main.app)
+    _enroll_demo_app(client)
+
+    # Access response includes unconfigured oauth_status
+    access = client.get(
+        "/api/services/demo-app/access",
+        headers=_as("admin@example.com"),
+    )
+    assert access.status_code == 200
+    assert access.json()["oauth_status"] == {
+        "configured": False,
+        "client_id": "",
+        "scope": "none",
+    }
+
+    # Service Manager cannot attach an OAuth client (403)
+    forbidden = client.post(
+        "/api/services/demo-app/oauth",
+        json={"client_id": "123.apps.googleusercontent.com", "client_secret": "GOCSPX-secret"},
+        headers=_as("manager@example.com"),
+    )
+    assert forbidden.status_code == 403
+
+    # Super Admin attaches via write-only manual entry (secret never stored in audit)
+    attached: dict[str, str] = {}
+
+    def fake_set_oauth(
+        service_name: str,
+        client_id: str,
+        client_secret: str,
+        region: str | None = None,
+    ) -> dict[str, Any]:
+        del service_name, region
+        attached["client_id"] = client_id
+        attached["client_secret"] = client_secret
+        return {"configured": True, "client_id": client_id, "scope": "service"}
+
+    monkeypatch.setattr(gcp, "set_iap_oauth_client", fake_set_oauth)
+
+    res = client.post(
+        "/api/services/demo-app/oauth",
+        json={
+            "client_id": "123.apps.googleusercontent.com",
+            "client_secret": "GOCSPX-super-secret",
+        },
+        headers=_as("admin@example.com"),
+    )
+    assert res.status_code == 200
+    assert res.json()["oauth_status"]["configured"] is True
+    assert attached["client_secret"] == "GOCSPX-super-secret"
+
+    # Audit log records client_id but NEVER the secret
+    audit_entries = client.get("/api/audit", headers=_as("admin@example.com")).json()["entries"]
+    oauth_entry = next(e for e in audit_entries if e["action"] == "CONFIGURE_OAUTH")
+    assert oauth_entry["target"] == "123.apps.googleusercontent.com"
+    assert "GOCSPX-super-secret" not in str(oauth_entry)
+
+    # Super Admin 1-click attach via Secret Manager
+    monkeypatch.setenv("IAP_MANAGER_OAUTH_CLIENT_ID_SECRET", "my-cid-secret")
+    monkeypatch.setenv("IAP_MANAGER_OAUTH_CLIENT_SECRET_SECRET", "my-csec-secret")
+    config.get_settings.cache_clear()
+
+    def fake_read_secret(name: str, project: str | None = None) -> str:
+        del project
+        return "sm-client-id" if name == "my-cid-secret" else "sm-secret-val"
+
+    monkeypatch.setattr(gcp, "read_secret_latest", fake_read_secret)
+
+    res_sm = client.post(
+        "/api/services/demo-app/oauth",
+        json={"use_project_secrets": True},
+        headers=_as("admin@example.com"),
+    )
+    assert res_sm.status_code == 200
+    assert res_sm.json()["oauth_status"]["client_id"] == "sm-client-id"
+    assert attached["client_secret"] == "sm-secret-val"
