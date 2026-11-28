@@ -9,6 +9,8 @@ updates:
     open-pull-requests-limit: 5
     groups:
       python-minor-patch:
+        patterns:
+          - "*"
         update-types:
           - "minor"
           - "patch"
@@ -26,6 +28,8 @@ updates:
     open-pull-requests-limit: 5
     groups:
       frontend-minor-patch:
+        patterns:
+          - "*"
         update-types:
           - "minor"
           - "patch"
