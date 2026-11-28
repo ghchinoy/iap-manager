@@ -1,5 +1,9 @@
 # Cloud Run IAP Access Manager (`iap-manager`)
 
+[![CI](https://github.com/ghchinoy/iap-manager/actions/workflows/ci.yml/badge.svg)](https://github.com/ghchinoy/iap-manager/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/ghchinoy/iap-manager)](https://github.com/ghchinoy/iap-manager/releases)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
 A standalone, Identity-Aware Proxy (IAP) protected web control plane for delegating per-service Cloud Run IAP (`roles/iap.httpsResourceAccessor`) user and group management in Google Cloud without granting project-wide IAM admin permissions.
 
 > **Full Step-by-Step Guide**: See [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md) for detailed UI workflows, role elevation instructions, outside-organization OAuth setup, and `gcloud` operations commands.
@@ -33,6 +37,8 @@ A standalone, Identity-Aware Proxy (IAP) protected web control plane for delegat
 Run [`deploy.sh`](deploy.sh) to idempotently create the least-privilege runtime service account (`iap-manager-run`), grant it `roles/iap.admin` + `roles/run.viewer`, create the GCS state bucket (`gs://iap-manager-state-<PROJECT>`), build the container, and deploy `iap-manager` behind native Cloud Run IAP (`--iap`):
 
 ```bash
+git clone https://github.com/ghchinoy/iap-manager.git
+cd iap-manager
 chmod +x deploy.sh
 PROJECT=<your-gcp-project-id> ./deploy.sh
 ```
@@ -91,6 +97,13 @@ Once deployed, open your Cloud Run service URL in your browser:
    - Paste one or more comma-separated emails (`alice@example.com, bob@gmail.com`) or Google Groups (`group:my-team@example.com`) and click **Grant IAP Access**.
    - Principals are automatically grouped into collapsible **Internal** and **Outside Org / External Domain** sections in the table.
 
+To verify a running instance from the terminal (locally or via `gcloud run services proxy`):
+
+```bash
+curl -sS http://127.0.0.1:8080/api/health
+# {"status":"ok","version":"0.1.0"}
+```
+
 For complete instructions, see [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md).
 
 ---
@@ -132,6 +145,8 @@ Requirements: **Python 3.13+** (3.11+ compatible) and **Node.js 22.23.4+** (or N
 ### 1. Clone & Configure Environment
 
 ```bash
+git clone https://github.com/ghchinoy/iap-manager.git
+cd iap-manager
 cp .env.example .env
 ```
 
@@ -142,7 +157,10 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements-dev.txt
 
-IAP_MANAGER_REQUIRE_IAP=0 IAP_MANAGER_DEV_EMAIL=you@example.com \
+IAP_MANAGER_REQUIRE_IAP=0 \
+IAP_MANAGER_DEV_EMAIL=you@example.com \
+IAP_MANAGER_SUPER_ADMINS=you@example.com \
+IAP_MANAGER_INTERNAL_DOMAIN=example.com \
   uvicorn backend.main:app --reload --port 8080
 ```
 
@@ -219,13 +237,18 @@ git push origin main --tags
 
 ### `"Empty Google Account OAuth client ID(s)/secret(s)"` on Outside-Org Projects
 
-Projects outside a Google Cloud Organization require a custom OAuth client attached to Cloud Run IAP. See [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md#outside-organization-custom-oauth-client-setup) for both the Secret Manager `deploy.sh` flags and the `gcloud iap settings set` command.
+Projects outside a Google Cloud Organization require a custom OAuth client attached to Cloud Run IAP. See [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md#3-outside-organization-custom-oauth-client-setup) for step-by-step Web OAuth creation, Secret Manager `deploy.sh` flags, and region-level `gcloud iap settings set` commands.
 
 ---
 
 ## Contributing
 
-Contributions are welcome via issues or pull requests. Please ensure `make verify` passes cleanly before opening a PR.
+Contributions are welcome!
+
+1. **Open an issue first** for major feature changes or architectural proposals so we can align on scope.
+2. **Fork and branch** from `main` using descriptive branch names (e.g., `fix/oauth-banner` or `feat/bulk-export`).
+3. **Verify locally** before opening a pull request — CI enforces all checks in `make verify` (Ruff, Mypy, Pytest, `npm audit`, TypeScript build, and lockstep version parity).
+4. **Open a pull request** referencing the related issue and summarizing your verification steps.
 
 ---
 
