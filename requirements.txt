@@ -1,6 +1,6 @@
 fastapi>=0.165.0
 uvicorn[standard]>=0.54.0
 pydantic>=2.14.4
-google-auth>=2.63.1
+google-auth>=2.63.3
 requests>=2.34.2
 google-cloud-storage>=2.19.0
