@@ -244,6 +244,8 @@ git tag -a v0.2.0 -m "Release v0.2.0"
 git push origin main --tags
 ```
 
+> **One-time GHCR visibility setup (maintainers & forks):** GitHub Container Registry creates new personal container packages as **private** by default. After pushing your first release tag, open the `iap-manager` package settings in GitHub Packages (**Package settings → Danger Zone → Change visibility → Public**) so unauthenticated `docker pull` and `./deploy.sh --image` commands succeed. The release workflow verifies anonymous pull access before creating the GitHub Release and will fail until the package is public.
+
 ---
 
 ## Troubleshooting
