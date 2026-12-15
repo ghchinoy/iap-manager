@@ -44,6 +44,7 @@ interface MeResponse {
   project: string;
   project_number: string;
   region: string;
+  internal_domain: string;
   super_admins: string[];
   protected_services?: string[];
   has_project_oauth_secrets?: boolean;
@@ -498,20 +499,21 @@ export default function App() {
     }
   };
 
+  const internalDomain = me?.internal_domain || 'example.com';
   const activeServiceMeta = services.find((s) => s.name === selectedService);
   const filteredPrincipals = (accessData?.principals || []).filter((p) =>
     p.member.toLowerCase().includes(principalFilter.toLowerCase()) ||
     (p.domain || '').toLowerCase().includes(principalFilter.toLowerCase())
   );
 
-  // Group principals: Internal (@google.com) first, then External domains grouped by @domain
+  // Group principals: Internal (@<internalDomain>) first, then External domains grouped by @domain
   const groupedPrincipals = React.useMemo(() => {
     const internal: PrincipalItem[] = [];
     const externalByDomain: Record<string, PrincipalItem[]> = {};
 
     for (const p of filteredPrincipals) {
       const dom = p.domain || (p.email.includes('@') ? p.email.split('@')[1].toLowerCase() : 'other');
-      const isExt = p.is_external ?? dom !== 'google.com';
+      const isExt = p.is_external ?? dom !== internalDomain;
       if (!isExt) {
         internal.push(p);
       } else {
@@ -530,9 +532,9 @@ export default function App() {
 
     if (internal.length > 0) {
       groups.push({
-        key: 'internal-google.com',
-        label: 'Google Internal (@google.com)',
-        domain: 'google.com',
+        key: `internal-${internalDomain}`,
+        label: `Internal (@${internalDomain})`,
+        domain: internalDomain,
         isExternal: false,
         items: internal,
       });
@@ -549,7 +551,7 @@ export default function App() {
     }
 
     return groups;
-  }, [filteredPrincipals]);
+  }, [filteredPrincipals, internalDomain]);
 
   return (
     <div>
@@ -562,7 +564,7 @@ export default function App() {
           <div>
             <h1 className="brand-title">Cloud Run IAP Access Manager</h1>
             <div className="brand-subtitle">
-              {me ? `${me.project} · ${me.region}` : 'Loading project...'}
+              {me ? `${me.project} · ${me.region} · @${me.internal_domain}` : 'Loading project...'}
             </div>
           </div>
         </div>
@@ -1176,7 +1178,7 @@ export default function App() {
                       Delegated Service Managers for `{activeServiceMeta.name}`
                     </h3>
                     <p className="card-subtitle">
-                      Only <code>@google.com</code> users may be designated as Service Managers. Service Managers can
+                      Only <code>@{internalDomain}</code> users may be designated as Service Managers. Service Managers can
                       add or remove IAP users on <code>{activeServiceMeta.name}</code>, but cannot see or manage any
                       other Cloud Run service unless explicitly added there by a Super Admin (
                       <code>{me?.super_admins?.join(', ') || 'Super Admin'}</code>).
@@ -1191,7 +1193,7 @@ export default function App() {
                         id="add-manager-input"
                         type="text"
                         className="input-text"
-                        placeholder="Delegate management to an internal colleague (e.g. colleague@example.com)"
+                        placeholder={`Delegate management to an internal colleague (e.g. colleague@${internalDomain})`}
                         value={newManagerInput}
                         onChange={(e) => setNewManagerInput(e.target.value)}
                         disabled={submitting}
