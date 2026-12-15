@@ -56,6 +56,7 @@ class Settings:
         self.state_blob = _env("IAP_MANAGER_STATE_BLOB", default="state.json")
 
         self.require_iap = _env("IAP_MANAGER_REQUIRE_IAP", default="0") == "1"
+        self.iap_audience = _env("IAP_MANAGER_IAP_AUDIENCE", default="").strip()
         self.dev_email = _env("IAP_MANAGER_DEV_EMAIL", default="dev@example.com").strip().lower()
 
         # Super Admins: ONLY these users can enroll new Cloud Run services from the
