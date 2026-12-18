@@ -30,6 +30,8 @@ from fastapi.testclient import TestClient
 
 from backend import auth, config, gcp, main, store
 
+_REAL_MUTATE_IAP_ACCESSORS = gcp.mutate_iap_accessors
+
 
 @pytest.fixture(autouse=True)
 def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -803,3 +805,310 @@ def test_get_me_exposes_internal_domain_and_manager_validation_uses_it(
     )
     assert invalid_acme.status_code == 422
     assert "colleague@acme.com" in invalid_acme.json()["detail"]
+
+
+def test_domain_and_service_account_grants_and_allowed_domains(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = TestClient(main.app)
+    _enroll_demo_app(client)
+
+    # Grant domain: and serviceAccount: with mixed casing
+    res = client.post(
+        "/api/services/demo-app/access/add",
+        json={
+            "members": [
+                "domain:Example.COM",
+                "serviceaccount:Bot@Proj.iam.gserviceaccount.com",
+            ]
+        },
+        headers=_as("manager@example.com"),
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["added"] == [
+        "domain:example.com",
+        "serviceAccount:bot@proj.iam.gserviceaccount.com",
+    ]
+    assert "domain:example.com" in body["members"]
+    assert "serviceAccount:bot@proj.iam.gserviceaccount.com" in body["members"]
+
+    # Invalid domain values are rejected with 422
+    for bad_domain in ("domain:not-a-domain", "domain:alice@example.com", "domain:.example.com"):
+        bad = client.post(
+            "/api/services/demo-app/access/add",
+            json={"members": [bad_domain]},
+            headers=_as("manager@example.com"),
+        )
+        assert bad.status_code == 422
+
+    # Enforce IAP_MANAGER_ALLOWED_DOMAINS on domain: and serviceAccount:
+    monkeypatch.setenv("IAP_MANAGER_ALLOWED_DOMAINS", "example.com")
+    config.get_settings.cache_clear()
+
+    assert (
+        client.post(
+            "/api/services/demo-app/access/add",
+            json={"members": ["domain:example.com"]},
+            headers=_as("manager@example.com"),
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            "/api/services/demo-app/access/add",
+            json={"members": ["domain:partner.example"]},
+            headers=_as("manager@example.com"),
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            "/api/services/demo-app/access/add",
+            json={"members": ["serviceAccount:bot@proj.iam.gserviceaccount.com"]},
+            headers=_as("manager@example.com"),
+        ).status_code
+        == 422
+    )
+
+    monkeypatch.setenv("IAP_MANAGER_ALLOWED_DOMAINS", "example.com,proj.iam.gserviceaccount.com")
+    config.get_settings.cache_clear()
+    assert (
+        client.post(
+            "/api/services/demo-app/access/add",
+            json={"members": ["serviceAccount:bot@proj.iam.gserviceaccount.com"]},
+            headers=_as("manager@example.com"),
+        ).status_code
+        == 200
+    )
+
+
+def test_rejects_public_special_principals_on_grant() -> None:
+    client = TestClient(main.app)
+    _enroll_demo_app(client)
+
+    for principal in ("allAuthenticatedUsers", "allUsers", "allusers"):
+        res = client.post(
+            "/api/services/demo-app/access/add",
+            json={"members": [principal]},
+            headers=_as("admin@example.com"),
+        )
+        assert res.status_code == 422
+
+
+def test_get_access_classifies_special_domain_and_service_account_principals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = TestClient(main.app)
+    _enroll_demo_app(client)
+
+    live_members = [
+        "allAuthenticatedUsers",
+        "allUsers",
+        "domain:example.com",
+        "domain:partner.example",
+        "serviceAccount:bot@proj.iam.gserviceaccount.com",
+        "user:Admin@example.com",
+        "user:manager@example.com",
+    ]
+    monkeypatch.setattr(
+        gcp,
+        "get_iap_accessors",
+        lambda service_name, region=None: {
+            "members": list(live_members),
+            "etag": "etag-special",
+            "raw_policy": {},
+        },
+    )
+
+    res = client.get("/api/services/demo-app/access", headers=_as("admin@example.com"))
+    assert res.status_code == 200
+    by_member = {p["member"]: p for p in res.json()["principals"]}
+
+    assert by_member["allAuthenticatedUsers"]["type"] == "special"
+    assert by_member["allAuthenticatedUsers"]["domain"] == ""
+    assert by_member["allAuthenticatedUsers"]["is_external"] is True
+    assert by_member["allAuthenticatedUsers"]["protected"] is False
+
+    assert by_member["allUsers"]["type"] == "special"
+    assert by_member["allUsers"]["domain"] == ""
+    assert by_member["allUsers"]["is_external"] is True
+    assert by_member["allUsers"]["protected"] is False
+
+    assert by_member["domain:example.com"]["type"] == "domain"
+    assert by_member["domain:example.com"]["domain"] == "example.com"
+    assert by_member["domain:example.com"]["is_external"] is False
+
+    assert by_member["domain:partner.example"]["type"] == "domain"
+    assert by_member["domain:partner.example"]["domain"] == "partner.example"
+    assert by_member["domain:partner.example"]["is_external"] is True
+
+    sa = by_member["serviceAccount:bot@proj.iam.gserviceaccount.com"]
+    assert sa["type"] == "serviceAccount"
+    assert sa["domain"] == "proj.iam.gserviceaccount.com"
+    assert sa["is_external"] is True
+
+    # Mixed-case Super Admin still matches canonical lowercase keys
+    assert by_member["user:Admin@example.com"]["role_badge"] == "Super Admin"
+    assert by_member["user:Admin@example.com"]["protected"] is True
+
+
+def test_revoke_special_principals_preserves_casing_and_removes_from_policy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = TestClient(main.app)
+    _enroll_demo_app(client)
+
+    policy_members = {
+        "user:admin@example.com",
+        "user:manager@example.com",
+        "allAuthenticatedUsers",
+        "allUsers",
+    }
+
+    def fake_get(service_name: str, region: str | None = None) -> dict[str, Any]:
+        del service_name, region
+        return {"members": sorted(policy_members), "etag": "etag-1", "raw_policy": {}}
+
+    def fake_mutate(
+        service_name: str,
+        region: str | None = None,
+        add_members: Sequence[str] | None = None,
+        remove_members: Sequence[str] | None = None,
+    ) -> list[str]:
+        del service_name, region
+        for m in add_members or ():
+            policy_members.add(m)
+        for m in remove_members or ():
+            policy_members.discard(m)
+        return sorted(policy_members)
+
+    monkeypatch.setattr(gcp, "get_iap_accessors", fake_get)
+    monkeypatch.setattr(gcp, "mutate_iap_accessors", fake_mutate)
+
+    for special in ("allAuthenticatedUsers", "allUsers"):
+        res = client.post(
+            "/api/services/demo-app/access/remove",
+            json={"members": [special]},
+            headers=_as("admin@example.com"),
+        )
+        assert res.status_code == 200
+        assert res.json()["removed"] == [special]
+        assert special not in res.json()["members"]
+
+    audit_entries = client.get("/api/audit", headers=_as("admin@example.com")).json()["entries"]
+    revoked_targets = [e["target"] for e in audit_entries if e["action"] == "REVOKE_ACCESS"]
+    assert "allAuthenticatedUsers" in revoked_targets
+    assert "allUsers" in revoked_targets
+
+
+def test_revoke_missing_member_returns_404_with_zero_audit_entries_and_partial_batch() -> None:
+    client = TestClient(main.app)
+    _enroll_demo_app(client)
+
+    # Missing member revocation returns 404 and records zero REVOKE_ACCESS audit entries
+    missing = client.post(
+        "/api/services/demo-app/access/remove",
+        json={"members": ["ghost@example.com"]},
+        headers=_as("manager@example.com"),
+    )
+    assert missing.status_code == 404
+
+    audit_before = client.get("/api/audit", headers=_as("admin@example.com")).json()["entries"]
+    assert [e for e in audit_before if e["action"] == "REVOKE_ACCESS"] == []
+
+    # Partial batch: only existing member is removed and audited
+    add_res = client.post(
+        "/api/services/demo-app/access/add",
+        json={"members": ["alice@example.com"]},
+        headers=_as("manager@example.com"),
+    )
+    assert add_res.status_code == 200
+
+    partial = client.post(
+        "/api/services/demo-app/access/remove",
+        json={"members": ["alice@example.com", "ghost@example.com"]},
+        headers=_as("manager@example.com"),
+    )
+    assert partial.status_code == 200
+    assert partial.json()["removed"] == ["user:alice@example.com"]
+    assert "user:alice@example.com" not in partial.json()["members"]
+
+    audit_after = client.get("/api/audit", headers=_as("admin@example.com")).json()["entries"]
+    revoke_entries = [e for e in audit_after if e["action"] == "REVOKE_ACCESS"]
+    assert len(revoke_entries) == 1
+    assert revoke_entries[0]["target"] == "user:alice@example.com"
+
+
+def test_mixed_case_protected_admin_revocation_returns_400() -> None:
+    client = TestClient(main.app)
+    _enroll_demo_app(client)
+
+    for target in ("user:Admin@example.com", "USER:MANAGER@EXAMPLE.COM"):
+        res = client.post(
+            "/api/services/demo-app/access/remove",
+            json={"members": [target]},
+            headers=_as("manager@example.com"),
+        )
+        assert res.status_code == 400
+
+    audit_entries = client.get("/api/audit", headers=_as("admin@example.com")).json()["entries"]
+    assert [e for e in audit_entries if e["action"] == "REVOKE_ACCESS"] == []
+
+
+def test_mutate_iap_accessors_skips_set_iam_policy_on_noop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT_NUMBER", "123456789012")
+    config.get_settings.cache_clear()
+    calls: list[str] = []
+
+    class FakeResp:
+        def __init__(self, status_code: int, payload: dict[str, Any]) -> None:
+            self.status_code = status_code
+            self._payload = payload
+            self.text = str(payload)
+
+        def json(self) -> dict[str, Any]:
+            return self._payload
+
+    class FakeSession:
+        def post(self, url: str, json: dict[str, Any], timeout: int = 20) -> FakeResp:
+            del json, timeout
+            calls.append(url)
+            if url.endswith(":getIamPolicy"):
+                return FakeResp(
+                    200,
+                    {
+                        "version": 1,
+                        "etag": "etag-1",
+                        "bindings": [
+                            {
+                                "role": gcp.IAP_ACCESSOR_ROLE,
+                                "members": ["user:admin@example.com"],
+                            }
+                        ],
+                    },
+                )
+            return FakeResp(200, {})
+
+    monkeypatch.setattr(gcp, "_session", FakeSession)
+
+    # Removing a missing member should NOT call setIamPolicy
+    result_noop_remove = _REAL_MUTATE_IAP_ACCESSORS(
+        "demo-app", remove_members=["user:missing@example.com"]
+    )
+    assert result_noop_remove == ["user:admin@example.com"]
+    assert not any(u.endswith(":setIamPolicy") for u in calls)
+
+    # Adding an already-present member should NOT call setIamPolicy
+    calls.clear()
+    result_noop_add = _REAL_MUTATE_IAP_ACCESSORS("demo-app", add_members=["user:admin@example.com"])
+    assert result_noop_add == ["user:admin@example.com"]
+    assert not any(u.endswith(":setIamPolicy") for u in calls)
+
+    # Adding a new member SHOULD call setIamPolicy
+    calls.clear()
+    result_add = _REAL_MUTATE_IAP_ACCESSORS("demo-app", add_members=["domain:example.com"])
+    assert result_add == ["domain:example.com", "user:admin@example.com"]
+    assert sum(1 for u in calls if u.endswith(":setIamPolicy")) == 1
