@@ -28,7 +28,7 @@
 #   BUCKET              GCS state bucket name (default: <SERVICE>-state-<PROJECT>)
 #   SUPER_ADMINS        Comma-separated Super Admin emails (defaults to active gcloud account)
 #   IAP_MEMBERS         Initial IAP accessors on iap-manager (defaults to SUPER_ADMINS)
-#   INTERNAL_DOMAIN     Org domain allowed to be Service Managers (default: google.com)
+#   INTERNAL_DOMAIN     Org domain allowed to be Service Managers (defaults to domain of first SUPER_ADMINS email)
 #   ALLOWED_DOMAINS     Optional comma-separated domain allowlist for IAP Accessors
 #   PROTECTED_SERVICES  Optional comma-separated service names that cannot be unenrolled
 #   IAP_OAUTH_CLIENT_ID_SECRET      Optional Secret Manager secret name for custom OAuth client ID (outside-org projects)
@@ -69,7 +69,7 @@ REGION="${REGION:-us-central1}"
 SERVICE="${SERVICE:-iap-manager}"
 SERVICE_ACCOUNT="${SERVICE_ACCOUNT:-iap-manager-run}"
 BUCKET="${BUCKET:-${SERVICE}-state-${PROJECT}}"
-INTERNAL_DOMAIN="${INTERNAL_DOMAIN:-google.com}"
+INTERNAL_DOMAIN="${INTERNAL_DOMAIN:-}"
 ALLOWED_DOMAINS="${ALLOWED_DOMAINS:-}"
 PROTECTED_SERVICES="${PROTECTED_SERVICES:-}"
 IAP_OAUTH_CLIENT_ID_SECRET="${IAP_OAUTH_CLIENT_ID_SECRET:-}"
@@ -80,6 +80,30 @@ if [[ -z "$SUPER_ADMINS" || "$SUPER_ADMINS" == "(unset)" ]]; then
   echo "ERROR: SUPER_ADMINS is not set and no active gcloud account was found." >&2
   echo "Run: PROJECT=${PROJECT} SUPER_ADMINS=you@example.com ./deploy.sh" >&2
   exit 1
+fi
+
+# Derive INTERNAL_DOMAIN from the first SUPER_ADMINS email when not explicitly set.
+INTERNAL_DOMAIN="$(printf '%s' "$INTERNAL_DOMAIN" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+if [[ -z "$INTERNAL_DOMAIN" ]]; then
+  _first_admin=""
+  IFS=',' read -r -a _admin_list <<< "$SUPER_ADMINS"
+  for _candidate in "${_admin_list[@]}"; do
+    _candidate="$(printf '%s' "$_candidate" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    [[ -z "$_candidate" ]] && continue
+    _first_admin="$_candidate"
+    break
+  done
+  _first_admin="${_first_admin#user:}"
+  _first_admin="$(printf '%s' "$_first_admin" | tr '[:upper:]' '[:lower:]')"
+  if [[ "$_first_admin" =~ ^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$ ]]; then
+    INTERNAL_DOMAIN="${_first_admin#*@}"
+  else
+    echo "ERROR: Could not derive INTERNAL_DOMAIN from SUPER_ADMINS='${SUPER_ADMINS}'." >&2
+    echo "Set a valid Super Admin email or specify INTERNAL_DOMAIN explicitly:" >&2
+    echo "Run: PROJECT=${PROJECT} SUPER_ADMINS=you@example.com INTERNAL_DOMAIN=example.com ./deploy.sh" >&2
+    exit 1
+  fi
+  unset _first_admin _admin_list _candidate
 fi
 
 # Default initial IAP users on iap-manager to SUPER_ADMINS unless explicitly overridden.
@@ -263,7 +287,8 @@ if [[ "$SETUP" == 1 ]]; then
 fi
 
 step "Done"
-note "URL:          $(url_of "$SERVICE")"
-note "Super Admin:  ${SUPER_ADMINS}"
-note "IAP Access:   ${IAP_MEMBERS}"
-note "State Bucket: gs://${BUCKET}"
+note "URL:             $(url_of "$SERVICE")"
+note "Super Admin:     ${SUPER_ADMINS}"
+note "Internal Domain: ${INTERNAL_DOMAIN}"
+note "IAP Access:      ${IAP_MEMBERS}"
+note "State Bucket:    gs://${BUCKET}"

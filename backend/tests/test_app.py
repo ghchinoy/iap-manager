@@ -584,3 +584,61 @@ def test_iap_jwt_preserves_super_admin_impersonation_only_after_verification(
     assert mgr_body["email"] == "manager@example.com"
     assert mgr_body["is_super_admin"] is False
     assert mgr_body["real_super_admin"] is False
+
+
+def test_internal_domain_derivation_and_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Unset IAP_MANAGER_INTERNAL_DOMAIN derives from first super_admins entry
+    monkeypatch.delenv("IAP_MANAGER_INTERNAL_DOMAIN", raising=False)
+    monkeypatch.setenv("IAP_MANAGER_SUPER_ADMINS", "admin@acme.com,backup@other.org")
+    config.get_settings.cache_clear()
+    assert config.get_settings().internal_domain == "acme.com"
+
+    # Unset IAP_MANAGER_INTERNAL_DOMAIN with no super_admins falls back to example.com
+    monkeypatch.setenv("IAP_MANAGER_SUPER_ADMINS", "")
+    config.get_settings.cache_clear()
+    assert config.get_settings().internal_domain == "example.com"
+
+    # Explicit IAP_MANAGER_INTERNAL_DOMAIN overrides super_admins domain
+    monkeypatch.setenv("IAP_MANAGER_SUPER_ADMINS", "admin@acme.com")
+    monkeypatch.setenv("IAP_MANAGER_INTERNAL_DOMAIN", "custom.org")
+    config.get_settings.cache_clear()
+    assert config.get_settings().internal_domain == "custom.org"
+
+
+def test_get_me_exposes_internal_domain_and_manager_validation_uses_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = TestClient(main.app)
+    _enroll_demo_app(client)
+
+    # /api/me returns configured internal_domain (example.com from fixture)
+    me_res = client.get("/api/me", headers=_as("admin@example.com"))
+    assert me_res.status_code == 200
+    assert me_res.json()["internal_domain"] == "example.com"
+
+    # Non-user principal returns 422 referencing colleague@example.com
+    invalid_res = client.put(
+        "/api/services/demo-app/managers",
+        json={"managers": ["group:ops@example.com"]},
+        headers=_as("admin@example.com"),
+    )
+    assert invalid_res.status_code == 422
+    assert "colleague@example.com" in invalid_res.json()["detail"]
+    assert "google.com" not in invalid_res.json()["detail"]
+
+    # When derived from acme.com super admin, /api/me and 422 error both reflect acme.com
+    monkeypatch.delenv("IAP_MANAGER_INTERNAL_DOMAIN", raising=False)
+    monkeypatch.setenv("IAP_MANAGER_SUPER_ADMINS", "admin@acme.com")
+    config.get_settings.cache_clear()
+
+    me_acme = client.get("/api/me", headers=_as("admin@acme.com"))
+    assert me_acme.status_code == 200
+    assert me_acme.json()["internal_domain"] == "acme.com"
+
+    invalid_acme = client.put(
+        "/api/services/demo-app/managers",
+        json={"managers": ["group:ops@acme.com"]},
+        headers=_as("admin@acme.com"),
+    )
+    assert invalid_acme.status_code == 422
+    assert "colleague@acme.com" in invalid_acme.json()["detail"]

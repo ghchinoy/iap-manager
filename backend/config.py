@@ -61,16 +61,32 @@ class Settings:
 
         # Super Admins: ONLY these users can enroll new Cloud Run services from the
         # project catalog, remove enrolled services, and assign per-service managers.
-        self.super_admins: set[str] = {
+        raw_super_admins = [
             e.strip().lower()
             for e in _env("IAP_MANAGER_SUPER_ADMINS", default="").split(",")
             if e.strip()
-        }
+        ]
+        self.super_admins: set[str] = set(raw_super_admins)
 
-        # Primary internal organization domain (used to group Internal vs External users in UI).
-        self.internal_domain = (
-            _env("IAP_MANAGER_INTERNAL_DOMAIN", default="example.com").strip().lower()
-        )
+        # Primary internal organization domain (used to group Internal vs External users in UI
+        # and restrict Service Manager delegation).
+        explicit_internal_domain = _env("IAP_MANAGER_INTERNAL_DOMAIN", default="").strip().lower()
+        if explicit_internal_domain:
+            self.internal_domain = explicit_internal_domain
+        else:
+            derived_domain = ""
+            if raw_super_admins:
+                first_admin = raw_super_admins[0]
+                if "@" in first_admin:
+                    local_part, domain_part = first_admin.split("@", 1)
+                    if (
+                        local_part
+                        and domain_part
+                        and "." in domain_part
+                        and not any(ch.isspace() for ch in domain_part)
+                    ):
+                        derived_domain = domain_part
+            self.internal_domain = derived_domain or "example.com"
 
         # Optional allowlist of email/group domains. Blank (default) allows any valid
         # email domain (e.g. @example.com, @gmail.com, external partners) since Cloud Run
