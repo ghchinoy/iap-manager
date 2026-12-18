@@ -205,9 +205,10 @@ def test_fresh_project_provisions_scoped_custom_roles_and_versioned_bucket(tmp_p
     assert not [c for c in calls if c[:2] == ["projects", "remove-iam-policy-binding"]]
     assert not [c for c in calls if c[:3] == ["storage", "buckets", "remove-iam-policy-binding"]]
 
-    # Enables Object Versioning and binds roles/storage.objectUser conditioned on state.json.
+    # Enables UBLA + Object Versioning and binds roles/storage.objectUser conditioned on state.json.
     bucket_updates = [c for c in calls if c[:3] == ["storage", "buckets", "update"]]
     assert len(bucket_updates) == 1
+    assert "--uniform-bucket-level-access" in bucket_updates[0]
     assert "--versioning" in bucket_updates[0]
     assert "gs://iap-manager-state-demo-proj" in bucket_updates[0]
 
@@ -266,10 +267,17 @@ def test_upgrade_removes_legacy_admin_bindings_after_adding_scoped_roles(tmp_pat
     )
     assert add_write_idx < remove_legacy_iap_idx
 
-    # Bucket versioning is enabled on the existing bucket, and roles/storage.objectUser
-    # is added BEFORE legacy roles/storage.objectAdmin is removed.
+    # UBLA and bucket versioning are enabled on the existing bucket BEFORE adding the
+    # conditional roles/storage.objectUser binding, which runs BEFORE removing legacy
+    # roles/storage.objectAdmin.
     assert not [c for c in calls if c[:3] == ["storage", "buckets", "create"]]
-    assert any(c[:3] == ["storage", "buckets", "update"] and "--versioning" in c for c in calls)
+    bucket_update_idx = next(
+        i
+        for i, c in enumerate(calls)
+        if c[:3] == ["storage", "buckets", "update"]
+        and "--uniform-bucket-level-access" in c
+        and "--versioning" in c
+    )
     add_obj_user_idx = next(
         i
         for i, c in enumerate(calls)
@@ -283,7 +291,7 @@ def test_upgrade_removes_legacy_admin_bindings_after_adding_scoped_roles(tmp_pat
         and _flag_value(c, "--role") == "roles/storage.objectAdmin"
         and _flag_value(c, "--condition") == "None"
     )
-    assert add_obj_user_idx < remove_obj_admin_idx
+    assert bucket_update_idx < add_obj_user_idx < remove_obj_admin_idx
 
 
 def test_soft_deleted_custom_role_is_undeleted_before_update(tmp_path: Path) -> None:

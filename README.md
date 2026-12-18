@@ -171,7 +171,7 @@ The `iapManagerCloudRunAdmin` conditional binding covers **all Cloud Run service
 
 ### Upgrading Existing Deployments
 
-If your project was previously deployed with unconditional `roles/iap.admin` or `roles/storage.objectAdmin`, re-run `./deploy.sh` **without** `--skip-setup`. The script creates the custom roles, applies the conditional bindings, enables GCS Object Versioning, and then automatically removes any legacy unconditional `roles/iap.admin` and `roles/storage.objectAdmin` bindings from `iap-manager-run`.
+If your project was previously deployed with unconditional `roles/iap.admin` or `roles/storage.objectAdmin`, re-run `./deploy.sh` **without** `--skip-setup`. The script creates the custom roles, enables Uniform Bucket-Level Access and GCS Object Versioning on the state bucket, applies the conditional bindings, and then automatically removes any legacy unconditional `roles/iap.admin` and `roles/storage.objectAdmin` bindings from `iap-manager-run`.
 
 ---
 

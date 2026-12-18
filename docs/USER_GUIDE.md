@@ -210,7 +210,7 @@ SUPER_ADMINS="admin1@example.com,admin2@example.com" \
 - **Cloud Run service discovery (`roles/run.viewer`)**:
   - Project-level read-only binding used to list live Cloud Run services and custom domain mappings during enrollment.
 - **Versioned GCS state bucket (`roles/storage.objectUser` on `state.json`)**:
-  - `deploy.sh` enables Object Versioning on `gs://<BUCKET>` and binds `roles/storage.objectUser` with CEL condition:
+  - `deploy.sh` enables Uniform Bucket-Level Access and Object Versioning on `gs://<BUCKET>` and binds `roles/storage.objectUser` with CEL condition:
     ```text
     resource.name == "projects/_/buckets/<BUCKET>/objects/state.json"
     ```
@@ -228,4 +228,4 @@ On projects deployed with earlier versions of `deploy.sh` that granted unconditi
 ```bash
 PROJECT="<your-gcp-project-id>" ./deploy.sh
 ```
-The script applies the scoped custom role bindings and bucket versioning first, then idempotently removes any legacy unconditional `roles/iap.admin` and `roles/storage.objectAdmin` bindings from `iap-manager-run`.
+The script enables Uniform Bucket-Level Access and bucket versioning, applies the scoped custom role and conditional bucket bindings first, and then idempotently removes any legacy unconditional `roles/iap.admin` and `roles/storage.objectAdmin` bindings from `iap-manager-run`.

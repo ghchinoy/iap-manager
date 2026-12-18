@@ -264,8 +264,8 @@ if [[ "$SETUP" == 1 ]]; then
     note "already exists"
   fi
   retry_cmd gcloud storage buckets update "gs://${BUCKET}" \
-    --project "$PROJECT" --versioning --quiet >/dev/null
-  note "object versioning enabled on gs://${BUCKET}"
+    --project "$PROJECT" --uniform-bucket-level-access --versioning --quiet >/dev/null
+  note "uniform bucket-level access and object versioning enabled on gs://${BUCKET}"
 
   STATE_BLOB_CONDITION_EXPR="resource.name == \"projects/_/buckets/${BUCKET}/objects/state.json\""
   STATE_BLOB_CONDITION="expression=${STATE_BLOB_CONDITION_EXPR},title=State file only,description=Scope state bucket object access to state.json"
