@@ -140,7 +140,7 @@ retry_cmd() {
 }
 
 PROJECT_NUMBER="$(gcloud projects describe "$PROJECT" --format='value(projectNumber)')"
-IAP_AUDIENCE="${IAP_AUDIENCE:-/projects/${PROJECT_NUMBER}/locations/${REGION}/services/${SERVICE}}"
+IAP_AUDIENCE="${IAP_AUDIENCE:-${IAP_MANAGER_IAP_AUDIENCE:-/projects/${PROJECT_NUMBER}/locations/${REGION}/services/${SERVICE}}}"
 note "Target project: ${PROJECT} (#${PROJECT_NUMBER}), region: ${REGION}, service: ${SERVICE}"
 
 if [[ "$SETUP" == 1 ]]; then

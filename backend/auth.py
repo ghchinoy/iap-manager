@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 
 import jwt as pyjwt
-from fastapi import Header, HTTPException
+from fastapi import Header, HTTPException, Request
 from google.auth import exceptions as google_auth_exceptions
 from google.auth.transport import requests as google_requests
 from google.oauth2 import id_token
@@ -35,6 +35,7 @@ _IAP_PREFIX = "accounts.google.com:"
 IAP_CERTS_URL = "https://www.gstatic.com/iap/verify/public_key-jwk"
 IAP_ISSUER = "https://cloud.google.com/iap"
 _EXPECTED_ALG = "ES256"
+_SAFE_IMPERSONATION_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 
 @dataclass(frozen=True)
@@ -174,11 +175,12 @@ def resolve_raw_email(raw_header: str | None) -> str:
 
 
 def current_caller(
+    request: Request,
     x_goog_iap_jwt_assertion: str | None = Header(default=None),
     x_goog_authenticated_user_email: str | None = Header(default=None),
     x_impersonate_user: str | None = Header(default=None),
 ) -> Caller:
-    """Resolve the caller and support safe 'Preview as user' for Super Admins."""
+    """Resolve the caller and support read-only 'Preview as user' for Super Admins."""
     settings = config.get_settings()
     if settings.require_iap:
         real_email = verify_iap_jwt(x_goog_iap_jwt_assertion, settings.iap_audience)
@@ -187,8 +189,18 @@ def current_caller(
     real_super = settings.is_super_admin(real_email)
 
     effective_email = real_email
-    if real_super and x_impersonate_user and x_impersonate_user.strip():
-        effective_email = x_impersonate_user.strip().lower()
+    impersonate_target = (x_impersonate_user or "").strip().lower()
+    if impersonate_target:
+        if request.method.upper() not in _SAFE_IMPERSONATION_METHODS:
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "Impersonation (X-Impersonate-User) is read-only and is not "
+                    "permitted on mutating requests. Exit 'View As' preview mode first."
+                ),
+            )
+        if real_super:
+            effective_email = impersonate_target
 
     return Caller(
         email=effective_email,

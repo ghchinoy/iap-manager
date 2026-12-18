@@ -84,10 +84,9 @@ class ConfigureOAuthRequest(BaseModel):
 
 def _require_super_admin(caller: Caller = Depends(current_caller)) -> Caller:
     if not caller.is_super_admin:
-        admins = ", ".join(sorted(get_settings().super_admins)) or "configured Super Admins"
         raise HTTPException(
             status_code=403,
-            detail=f"Only a Super Admin ({admins}) can perform this action.",
+            detail="Only a Super Admin can perform this action.",
         )
     return caller
 
@@ -203,7 +202,8 @@ def get_me(caller: Caller = Depends(current_caller)) -> dict[str, Any]:
     cfg = get_settings()
     all_services = store.list_services()
     visible = [s.name for s in all_services if store.can_manage(caller.email, s.name)]
-    all_known_managers = sorted(store.all_designated_managers())
+    is_real_admin = caller.real_super_admin
+    all_known_managers = sorted(store.all_designated_managers()) if is_real_admin else []
     return {
         "email": caller.email,
         "real_email": caller.real_email,
@@ -213,8 +213,8 @@ def get_me(caller: Caller = Depends(current_caller)) -> dict[str, Any]:
         "project_number": cfg.project_number,
         "region": cfg.region,
         "internal_domain": cfg.internal_domain,
-        "super_admins": sorted(cfg.super_admins),
-        "protected_services": sorted(cfg.protected_services),
+        "super_admins": sorted(cfg.super_admins) if is_real_admin else [],
+        "protected_services": sorted(cfg.protected_services) if is_real_admin else [],
         "has_project_oauth_secrets": cfg.has_project_oauth_secrets,
         "managed_services": visible,
         "known_managers": all_known_managers,
@@ -419,7 +419,7 @@ def get_service_iap_access(
         ) from exc
 
     cfg = get_settings()
-    protected = _protected_iam_members(svc, caller.email)
+    protected = _protected_iam_members(svc, caller.real_email)
     super_set = {f"user:{a.strip().lower()}" for a in cfg.super_admins}
     manager_set = {f"user:{m.strip().lower()}" for m in svc.managers}
 
@@ -591,7 +591,7 @@ def remove_service_iap_access(
 ) -> dict[str, Any]:
     """Remove one or more users/groups from roles/iap.httpsResourceAccessor (with anti-lockout guard)."""
     caller, svc = dep
-    protected = _protected_iam_members(svc, caller.email)
+    protected = _protected_iam_members(svc, caller.real_email)
 
     to_remove: list[str] = []
     for raw in req.members:

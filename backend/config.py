@@ -16,9 +16,12 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from functools import lru_cache
 from pathlib import Path
+
+log = logging.getLogger(__name__)
 
 
 def _env(*names: str, default: str = "") -> str:
@@ -55,8 +58,33 @@ class Settings:
         self.state_bucket = _env("IAP_MANAGER_BUCKET", default="")
         self.state_blob = _env("IAP_MANAGER_STATE_BLOB", default="state.json")
 
-        self.require_iap = _env("IAP_MANAGER_REQUIRE_IAP", default="0") == "1"
-        self.iap_audience = _env("IAP_MANAGER_IAP_AUDIENCE", default="").strip()
+        raw_require_iap = _env("IAP_MANAGER_REQUIRE_IAP", default="1").strip().lower()
+        require_iap = raw_require_iap not in {"0", "false", "no", "off"}
+        cloud_run_service = _env("K_SERVICE", default="").strip()
+        allow_cloud_run_dev_bypass = _env(
+            "IAP_MANAGER_ALLOW_CLOUD_RUN_DEV_BYPASS", default="0"
+        ).strip().lower() in {"1", "true", "yes"}
+        if cloud_run_service and not require_iap and not allow_cloud_run_dev_bypass:
+            log.warning(
+                "Ignoring IAP_MANAGER_REQUIRE_IAP=%s on Cloud Run (K_SERVICE=%s); "
+                "enforcing IAP JWT verification.",
+                raw_require_iap,
+                cloud_run_service,
+            )
+            require_iap = True
+        self.require_iap = require_iap
+
+        explicit_audience = _env("IAP_MANAGER_IAP_AUDIENCE", default="").strip()
+        if explicit_audience:
+            self.iap_audience = explicit_audience
+        elif self.project_number.strip() and self.region.strip() and self.self_service.strip():
+            self.iap_audience = (
+                f"/projects/{self.project_number.strip()}"
+                f"/locations/{self.region.strip()}"
+                f"/services/{self.self_service.strip()}"
+            )
+        else:
+            self.iap_audience = ""
         self.dev_email = _env("IAP_MANAGER_DEV_EMAIL", default="dev@example.com").strip().lower()
 
         # Super Admins: ONLY these users can enroll new Cloud Run services from the

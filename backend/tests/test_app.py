@@ -39,6 +39,11 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("IAP_MANAGER_BUCKET", "")
     monkeypatch.setenv("IAP_MANAGER_SUPER_ADMINS", "admin@example.com")
     monkeypatch.setenv("IAP_MANAGER_INTERNAL_DOMAIN", "example.com")
+    monkeypatch.setenv("IAP_MANAGER_REQUIRE_IAP", "0")
+    monkeypatch.delenv("K_SERVICE", raising=False)
+    monkeypatch.delenv("IAP_MANAGER_ALLOW_CLOUD_RUN_DEV_BYPASS", raising=False)
+    monkeypatch.delenv("IAP_MANAGER_IAP_AUDIENCE", raising=False)
+    monkeypatch.delenv("GOOGLE_CLOUD_PROJECT_NUMBER", raising=False)
     config.get_settings.cache_clear()
 
     # Mock GCP API calls so tests run offline and fast
@@ -1112,3 +1117,234 @@ def test_mutate_iap_accessors_skips_set_iam_policy_on_noop(
     result_add = _REAL_MUTATE_IAP_ACCESSORS("demo-app", add_members=["domain:example.com"])
     assert result_add == ["domain:example.com", "user:admin@example.com"]
     assert sum(1 for u in calls if u.endswith(":setIamPolicy")) == 1
+
+
+def test_require_iap_defaults_fail_closed_when_unset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("IAP_MANAGER_REQUIRE_IAP", raising=False)
+    config.get_settings.cache_clear()
+
+    assert config.Settings().require_iap is True
+    assert config.get_settings().require_iap is True
+
+    client = TestClient(main.app)
+    assert client.get("/api/me").status_code == 401
+    assert client.get("/api/me", headers=_as("admin@example.com")).status_code == 401
+    assert client.get("/api/health").status_code == 200
+
+
+def test_cloud_run_k_service_blocks_dev_bypass_unless_overridden(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setenv("IAP_MANAGER_REQUIRE_IAP", "0")
+    monkeypatch.setenv("K_SERVICE", "iap-manager")
+    config.get_settings.cache_clear()
+
+    with caplog.at_level(logging.WARNING, logger="backend.config"):
+        settings = config.get_settings()
+
+    assert settings.require_iap is True
+    assert "K_SERVICE=iap-manager" in caplog.text
+
+    client = TestClient(main.app)
+    assert client.get("/api/me", headers=_as("admin@example.com")).status_code == 401
+
+    # Explicit testing override allows dev bypass when K_SERVICE is set
+    monkeypatch.setenv("IAP_MANAGER_ALLOW_CLOUD_RUN_DEV_BYPASS", "1")
+    config.get_settings.cache_clear()
+    assert config.get_settings().require_iap is False
+    assert client.get("/api/me", headers=_as("admin@example.com")).status_code == 200
+
+
+def test_iap_audience_derived_from_project_metadata_and_overridden_by_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    derived_audience = "/projects/123456789012/locations/us-central1/services/iap-manager"
+    private_key, _ = _setup_iap_jwks(monkeypatch, audience="")
+    monkeypatch.delenv("IAP_MANAGER_IAP_AUDIENCE", raising=False)
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT_NUMBER", "123456789012")
+    monkeypatch.setenv("GOOGLE_CLOUD_REGION", "us-central1")
+    monkeypatch.setenv("IAP_MANAGER_SERVICE", "iap-manager")
+    config.get_settings.cache_clear()
+
+    assert config.get_settings().iap_audience == derived_audience
+
+    client = TestClient(main.app)
+    valid_jwt = _sign_iap_jwt(private_key, email="admin@example.com", audience=derived_audience)
+    res = client.get("/api/me", headers={"X-Goog-IAP-JWT-Assertion": valid_jwt})
+    assert res.status_code == 200
+    assert res.json()["real_email"] == "admin@example.com"
+
+    # Explicit IAP_MANAGER_IAP_AUDIENCE overrides derived audience
+    explicit_aud = "/projects/123456789012/global/backendServices/999999"
+    monkeypatch.setenv("IAP_MANAGER_IAP_AUDIENCE", explicit_aud)
+    config.get_settings.cache_clear()
+    assert config.get_settings().iap_audience == explicit_aud
+    assert client.get("/api/me", headers={"X-Goog-IAP-JWT-Assertion": valid_jwt}).status_code == 401
+
+    explicit_jwt = _sign_iap_jwt(private_key, email="admin@example.com", audience=explicit_aud)
+    assert (
+        client.get("/api/me", headers={"X-Goog-IAP-JWT-Assertion": explicit_jwt}).status_code == 200
+    )
+
+
+def test_impersonation_allows_reads_and_blocks_all_mutating_endpoints() -> None:
+    client = TestClient(main.app)
+    _enroll_demo_app(client)
+
+    impersonate_headers = {
+        **_as("admin@example.com"),
+        "X-Impersonate-User": "manager@example.com",
+    }
+
+    # Read endpoints succeed under View As impersonation
+    me_res = client.get("/api/me", headers=impersonate_headers)
+    assert me_res.status_code == 200
+    assert me_res.json()["email"] == "manager@example.com"
+    assert me_res.json()["real_email"] == "admin@example.com"
+
+    svcs_res = client.get("/api/services", headers=impersonate_headers)
+    assert svcs_res.status_code == 200
+    assert [s["name"] for s in svcs_res.json()["services"]] == ["demo-app"]
+
+    access_res = client.get("/api/services/demo-app/access", headers=impersonate_headers)
+    assert access_res.status_code == 200
+    assert access_res.json()["can_edit_managers"] is False
+
+    # Every mutating endpoint returns HTTP 403 when X-Impersonate-User is present
+    mutating_calls = [
+        client.post(
+            "/api/services/demo-app/access/add",
+            json={"members": ["alice@example.com"]},
+            headers=impersonate_headers,
+        ),
+        client.post(
+            "/api/services/demo-app/access/remove",
+            json={"members": ["alice@example.com"]},
+            headers=impersonate_headers,
+        ),
+        client.post(
+            "/api/services",
+            json={"name": "analytics-app", "managers": []},
+            headers=impersonate_headers,
+        ),
+        client.put(
+            "/api/services/demo-app/managers",
+            json={"managers": ["manager@example.com"]},
+            headers=impersonate_headers,
+        ),
+        client.delete("/api/services/demo-app", headers=impersonate_headers),
+        client.post(
+            "/api/services/demo-app/oauth",
+            json={"client_id": "123.apps.googleusercontent.com", "client_secret": "secret"},
+            headers=impersonate_headers,
+        ),
+    ]
+    for resp in mutating_calls:
+        assert resp.status_code == 403
+        assert "read-only" in resp.json()["detail"].lower()
+
+    # Non-Super Admin sending X-Impersonate-User on mutating endpoints also receives 403
+    non_admin_impersonate = {
+        **_as("manager@example.com"),
+        "X-Impersonate-User": "admin@example.com",
+    }
+    res_non_admin = client.post(
+        "/api/services/demo-app/access/add",
+        json={"members": ["alice@example.com"]},
+        headers=non_admin_impersonate,
+    )
+    assert res_non_admin.status_code == 403
+
+
+def test_anti_lockout_uses_real_email_not_impersonated_email(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = TestClient(main.app)
+    _enroll_demo_app(client)
+
+    # Add a regular accessor alice@example.com to demo-app
+    add_res = client.post(
+        "/api/services/demo-app/access/add",
+        json={"members": ["alice@example.com"]},
+        headers=_as("admin@example.com"),
+    )
+    assert add_res.status_code == 200
+
+    # Even if an impersonated target passes can_manage, anti-lockout uses caller.real_email
+    monkeypatch.setattr(store.store, "can_manage", lambda email, service_name: True)
+    res = client.get(
+        "/api/services/demo-app/access",
+        headers={**_as("admin@example.com"), "X-Impersonate-User": "alice@example.com"},
+    )
+    assert res.status_code == 200
+    by_member = {p["member"]: p for p in res.json()["principals"]}
+    assert by_member["user:admin@example.com"]["protected"] is True
+    assert by_member["user:manager@example.com"]["protected"] is True
+    assert by_member["user:alice@example.com"]["protected"] is False
+
+
+def test_get_me_scopes_admin_metadata_to_real_super_admins(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("IAP_MANAGER_PROTECTED_SERVICES", "demo-app")
+    config.get_settings.cache_clear()
+
+    client = TestClient(main.app)
+    _enroll_demo_app(client)
+
+    # Non-admin receives empty lists for admin metadata while keeping response keys
+    mgr_me = client.get("/api/me", headers=_as("manager@example.com")).json()
+    assert mgr_me["super_admins"] == []
+    assert mgr_me["known_managers"] == []
+    assert mgr_me["protected_services"] == []
+    assert mgr_me["managed_services"] == ["demo-app"]
+
+    # Real Super Admin receives populated admin metadata
+    admin_me = client.get("/api/me", headers=_as("admin@example.com")).json()
+    assert admin_me["super_admins"] == ["admin@example.com"]
+    assert admin_me["known_managers"] == ["admin@example.com", "manager@example.com"]
+    assert admin_me["protected_services"] == ["demo-app"]
+
+    # Real Super Admin previewing as a non-admin retains admin metadata for View As UI
+    preview_me = client.get(
+        "/api/me",
+        headers={**_as("admin@example.com"), "X-Impersonate-User": "manager@example.com"},
+    ).json()
+    assert preview_me["real_super_admin"] is True
+    assert preview_me["is_super_admin"] is False
+    assert preview_me["super_admins"] == ["admin@example.com"]
+    assert preview_me["known_managers"] == ["admin@example.com", "manager@example.com"]
+    assert preview_me["protected_services"] == ["demo-app"]
+
+
+def test_require_super_admin_403_does_not_leak_admin_emails() -> None:
+    client = TestClient(main.app)
+    _enroll_demo_app(client)
+
+    forbidden_responses = [
+        client.get("/api/catalog/cloud-run", headers=_as("manager@example.com")),
+        client.post(
+            "/api/services",
+            json={"name": "analytics-app", "managers": []},
+            headers=_as("manager@example.com"),
+        ),
+        client.put(
+            "/api/services/demo-app/managers",
+            json={"managers": []},
+            headers=_as("manager@example.com"),
+        ),
+        client.delete("/api/services/demo-app", headers=_as("manager@example.com")),
+        client.post(
+            "/api/services/demo-app/oauth",
+            json={"client_id": "123.apps.googleusercontent.com", "client_secret": "secret"},
+            headers=_as("manager@example.com"),
+        ),
+    ]
+    for res in forbidden_responses:
+        assert res.status_code == 403
+        detail = res.json()["detail"]
+        assert "admin@example.com" not in detail
+        assert "Super Admin" in detail
