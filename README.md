@@ -221,8 +221,8 @@ All environment variables are documented in [`.env.example`](.env.example):
 | `IAP_MANAGER_ALLOWED_DOMAINS` | *(empty — all allowed)* | Optional comma-separated allowlist for IAP Accessor domains. Leave empty to permit external domains (`@gmail.com`, etc.). |
 | `IAP_MANAGER_PROTECTED_SERVICES` | *(empty)* | Optional comma-separated list of enrolled service names that cannot be unenrolled from the UI or API. |
 | `IAP_MANAGER_BUCKET` | *(empty — local `./data/state.json`)* | GCS bucket storing `state.json` (set automatically to `iap-manager-state-<PROJECT>` by `deploy.sh`). |
-| `IAP_MANAGER_REQUIRE_IAP` | `0` | Set to `1` in production to require and cryptographically verify `X-Goog-IAP-JWT-Assertion` (ignoring unsigned `X-Goog-Authenticated-User-Email` headers). |
-| `IAP_MANAGER_IAP_AUDIENCE` | *(empty)* | Expected IAP JWT `aud` claim when `IAP_MANAGER_REQUIRE_IAP=1` (e.g., `/projects/<PROJECT_NUMBER>/locations/<REGION>/services/<SERVICE>`; configured automatically by `deploy.sh`). Fails closed with HTTP 401 if empty while `IAP_MANAGER_REQUIRE_IAP=1`. |
+| `IAP_MANAGER_REQUIRE_IAP` | `1` | Fail-closed by default: requires and cryptographically verifies `X-Goog-IAP-JWT-Assertion` (ignoring unsigned `X-Goog-Authenticated-User-Email` headers). Set to `0` **only** for local dev (blocked automatically on Cloud Run when `K_SERVICE` is set). |
+| `IAP_MANAGER_IAP_AUDIENCE` | Derived from `GOOGLE_CLOUD_PROJECT_NUMBER`, `GOOGLE_CLOUD_REGION`, and `IAP_MANAGER_SERVICE` | Expected IAP JWT `aud` claim when `IAP_MANAGER_REQUIRE_IAP=1` (defaults to `/projects/<PROJECT_NUMBER>/locations/<REGION>/services/<SERVICE>`; explicit values override). Fails closed with HTTP 401 if neither explicit nor derivable. |
 | `IAP_MANAGER_DEV_EMAIL` | `dev@example.com` | Fallback caller identity when `IAP_MANAGER_REQUIRE_IAP=0`. |
 | `IAP_MANAGER_OAUTH_CLIENT_ID_SECRET` | *(empty)* | Optional Secret Manager secret name holding a custom Web OAuth Client ID (enables 1-click UI attachment on outside-org projects). |
 | `IAP_MANAGER_OAUTH_CLIENT_SECRET_SECRET` | *(empty)* | Optional Secret Manager secret name holding the corresponding OAuth Client Secret. |
