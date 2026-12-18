@@ -33,13 +33,14 @@
 #   PROTECTED_SERVICES  Optional comma-separated service names that cannot be unenrolled
 #   IAP_OAUTH_CLIENT_ID_SECRET      Optional Secret Manager secret name for custom OAuth client ID (outside-org projects)
 #   IAP_OAUTH_CLIENT_SECRET_SECRET  Optional Secret Manager secret name for custom OAuth client secret (outside-org projects)
+#   IAP_AUDIENCE        Expected IAP JWT audience (default: /projects/<PROJECT_NUMBER>/locations/<REGION>/services/<SERVICE>)
 
 set -euo pipefail
 
 unset PYTHONPATH
 
 usage() {
-  sed -n '16,35p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '16,36p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 SETUP=1
@@ -139,6 +140,7 @@ retry_cmd() {
 }
 
 PROJECT_NUMBER="$(gcloud projects describe "$PROJECT" --format='value(projectNumber)')"
+IAP_AUDIENCE="${IAP_AUDIENCE:-/projects/${PROJECT_NUMBER}/locations/${REGION}/services/${SERVICE}}"
 note "Target project: ${PROJECT} (#${PROJECT_NUMBER}), region: ${REGION}, service: ${SERVICE}"
 
 if [[ "$SETUP" == 1 ]]; then
@@ -206,7 +208,7 @@ else
 fi
 
 ENV_VARS="^;^GOOGLE_CLOUD_PROJECT=${PROJECT};GOOGLE_CLOUD_PROJECT_NUMBER=${PROJECT_NUMBER};GOOGLE_CLOUD_REGION=${REGION}"
-ENV_VARS="${ENV_VARS};IAP_MANAGER_REQUIRE_IAP=1;IAP_MANAGER_BUCKET=${BUCKET}"
+ENV_VARS="${ENV_VARS};IAP_MANAGER_REQUIRE_IAP=1;IAP_MANAGER_IAP_AUDIENCE=${IAP_AUDIENCE};IAP_MANAGER_BUCKET=${BUCKET}"
 ENV_VARS="${ENV_VARS};IAP_MANAGER_SUPER_ADMINS=${SUPER_ADMINS};IAP_MANAGER_SERVICE=${SERVICE}"
 ENV_VARS="${ENV_VARS};IAP_MANAGER_INTERNAL_DOMAIN=${INTERNAL_DOMAIN}"
 if [[ -n "$ALLOWED_DOMAINS" ]]; then
