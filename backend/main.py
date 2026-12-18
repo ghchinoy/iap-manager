@@ -194,6 +194,7 @@ def get_me(caller: Caller = Depends(current_caller)) -> dict[str, Any]:
         "project": cfg.project,
         "project_number": cfg.project_number,
         "region": cfg.region,
+        "internal_domain": cfg.internal_domain,
         "super_admins": sorted(cfg.super_admins),
         "protected_services": sorted(cfg.protected_services),
         "has_project_oauth_secrets": cfg.has_project_oauth_secrets,
@@ -274,7 +275,7 @@ def list_available_cloud_run_services(
 
 
 def _validate_service_manager_email(raw_m: str) -> str:
-    """Validate that a Service Manager is an individual user in the internal domain (@google.com)."""
+    """Validate that a Service Manager is an individual user in the configured internal domain."""
     cfg = get_settings()
     try:
         norm = gcp.normalize_iam_member(raw_m)
@@ -283,7 +284,10 @@ def _validate_service_manager_email(raw_m: str) -> str:
     if not norm.startswith("user:"):
         raise HTTPException(
             status_code=422,
-            detail="Service managers must be individual user emails (e.g. colleague@google.com).",
+            detail=(
+                f"Service managers must be individual user emails "
+                f"(e.g. colleague@{cfg.internal_domain})."
+            ),
         )
     email = norm.split(":", 1)[1]
     domain = email.split("@", 1)[1].lower() if "@" in email else ""

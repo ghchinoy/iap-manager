@@ -50,7 +50,7 @@ This guide covers end-to-end UI workflows, delegated role management, outside-or
 ### Workflow B: Promote an Accessor to Service Manager (or Add a New Manager)
 *(Super Admin only)*
 
-> **Internal-Domain Policy**: Only accounts matching `IAP_MANAGER_INTERNAL_DOMAIN` (default: `google.com`) can be designated as **Service Managers**. External domain accounts (e.g., `@gmail.com`) can be granted end-user **`Accessor`** access, and appear under the **Outside Org / External Domain** section, while the backend enforces `HTTP 422` on non-internal Service Manager promotions.
+> **Internal-Domain Policy**: Only accounts matching `IAP_MANAGER_INTERNAL_DOMAIN` (automatically derived from the domain of the first `SUPER_ADMINS` email in `deploy.sh` and local development with a fallback of `example.com`, or overridden explicitly via `INTERNAL_DOMAIN`) can be designated as **Service Managers**. External domain accounts (e.g., `@gmail.com`) can be granted end-user **`Accessor`** access, and appear under the **Outside Org / External Domain** section, while the backend enforces `HTTP 422` on non-internal Service Manager promotions.
 
 #### Option 1: 1-Click Promotion in the Users Table
 1. Select the service in the left sidebar.
