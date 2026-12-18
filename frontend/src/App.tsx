@@ -376,14 +376,22 @@ export default function App() {
     setSubmitting(true);
     setBanner(null);
     try {
-      await apiFetch(`/api/services/${encodeURIComponent(selectedService)}/access/remove`, {
+      const res = await apiFetch(`/api/services/${encodeURIComponent(selectedService)}/access/remove`, {
         method: 'POST',
         body: JSON.stringify({ members: [member] }),
       });
-      setBanner({
-        type: 'success',
-        text: `Revoked IAP access on ${selectedService} for ${member}`,
-      });
+      const removed: string[] = Array.isArray(res?.removed) ? res.removed : [];
+      if (removed.length === 0) {
+        setBanner({
+          type: 'error',
+          text: `No matching IAP principal was removed on ${selectedService} for ${member}.`,
+        });
+      } else {
+        setBanner({
+          type: 'success',
+          text: `Revoked IAP access on ${selectedService} for ${removed.join(', ')}`,
+        });
+      }
       await loadServiceAccess(selectedService);
     } catch (err: any) {
       setBanner({ type: 'error', text: err.message });
@@ -529,12 +537,17 @@ export default function App() {
     (p.domain || '').toLowerCase().includes(principalFilter.toLowerCase())
   );
 
-  // Group principals: Internal (@<internalDomain>) first, then External domains grouped by @domain
+  // Group principals: Special/Public warning section first, then Internal (@<internalDomain>), then External domains grouped by @domain
   const groupedPrincipals = React.useMemo(() => {
+    const special: PrincipalItem[] = [];
     const internal: PrincipalItem[] = [];
     const externalByDomain: Record<string, PrincipalItem[]> = {};
 
     for (const p of filteredPrincipals) {
+      if (p.type === 'special') {
+        special.push(p);
+        continue;
+      }
       const dom = p.domain || (p.email.includes('@') ? p.email.split('@')[1].toLowerCase() : 'other');
       const isExt = p.is_external ?? dom !== internalDomain;
       if (!isExt) {
@@ -550,8 +563,20 @@ export default function App() {
       label: string;
       domain: string;
       isExternal: boolean;
+      isSpecial?: boolean;
       items: PrincipalItem[];
     }> = [];
+
+    if (special.length > 0) {
+      groups.push({
+        key: 'special-public',
+        label: 'Special / Broad Access Principals (Public / Any Google Account)',
+        domain: '',
+        isExternal: true,
+        isSpecial: true,
+        items: special,
+      });
+    }
 
     if (internal.length > 0) {
       groups.push({
@@ -940,7 +965,7 @@ export default function App() {
                       id="grant-access-input"
                       type="text"
                       className="input-text"
-                      placeholder="Add user(s) or group: e.g. alice@example.com, bob@gmail.com, group:team@example.com"
+                      placeholder="Add principals: e.g. alice@example.com, group:team@example.com, domain:example.com, serviceAccount:bot@proj.iam.gserviceaccount.com"
                       value={newPrincipalInput}
                       onChange={(e) => setNewPrincipalInput(e.target.value)}
                       disabled={submitting}
@@ -1020,7 +1045,11 @@ export default function App() {
                                 onClick={() => toggleGroup(group.key)}
                                 title={isCollapsed ? `Click to expand ${group.label}` : `Click to collapse ${group.label}`}
                                 style={{
-                                  background: group.isExternal ? 'var(--status-warn-bg)' : 'var(--bg-subtle)',
+                                  background: group.isSpecial
+                                    ? 'var(--status-danger-bg)'
+                                    : group.isExternal
+                                    ? 'var(--status-warn-bg)'
+                                    : 'var(--bg-subtle)',
                                   cursor: 'pointer',
                                   userSelect: 'none',
                                 }}
@@ -1031,13 +1060,18 @@ export default function App() {
                                     padding: '8px 14px',
                                     fontSize: '12px',
                                     fontWeight: 600,
-                                    color: group.isExternal ? 'var(--status-warn)' : 'var(--text-secondary)',
+                                    color: group.isSpecial
+                                      ? 'var(--status-danger)'
+                                      : group.isExternal
+                                      ? 'var(--status-warn)'
+                                      : 'var(--text-secondary)',
                                     borderBottom: '1px solid var(--border-hairline)',
                                   }}
                                 >
                                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
                                       {isCollapsed ? <ChevronRight size={15} /> : <ChevronDown size={15} />}
+                                      {group.isSpecial && <AlertTriangle size={14} />}
                                       <span>{group.label}</span>
                                     </span>
                                     <span className="mono-cell" style={{ fontSize: '11.5px', display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
@@ -1054,14 +1088,29 @@ export default function App() {
                                 </td>
                               </tr>
                               {!isCollapsed &&
-                                group.items.map((p) => (
+                                group.items.map((p) => {
+                                  const displayDomain = p.domain || group.domain;
+                                  const scopeLabel =
+                                    p.member === 'allUsers'
+                                      ? 'Public (All Users)'
+                                      : p.member === 'allAuthenticatedUsers'
+                                      ? 'Any Google Account'
+                                      : 'Special Scope';
+                                  return (
                               <tr key={p.member}>
                                 <td className="mono-cell">{p.email}</td>
                                 <td>
                                   <span
                                     className="role-tag"
                                     style={
-                                      group.isExternal
+                                      group.isSpecial || !displayDomain
+                                        ? {
+                                            background: 'var(--status-danger-bg)',
+                                            color: 'var(--status-danger)',
+                                            border: '1px solid var(--status-danger-border)',
+                                            textTransform: 'none',
+                                          }
+                                        : group.isExternal
                                         ? {
                                             background: 'var(--status-warn-bg)',
                                             color: 'var(--status-warn)',
@@ -1075,7 +1124,7 @@ export default function App() {
                                           }
                                     }
                                   >
-                                    @{p.domain || group.domain}
+                                    {displayDomain ? `@${displayDomain}` : scopeLabel}
                                   </span>
                                 </td>
                                 <td>
@@ -1192,7 +1241,8 @@ export default function App() {
                                   </div>
                                 </td>
                               </tr>
-                                ))}
+                                  );
+                                })}
                             </React.Fragment>
                           );
                         })

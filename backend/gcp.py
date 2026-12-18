@@ -36,6 +36,17 @@ IAP_ACCESSOR_ROLE = "roles/iap.httpsResourceAccessor"
 _CLOUD_PLATFORM_SCOPES = ("https://www.googleapis.com/auth/cloud-platform",)
 _IAM_POLICY_VERSION = 3
 _EMAIL_RE = re.compile(r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$")
+_DOMAIN_RE = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$")
+SPECIAL_IAM_PRINCIPALS: dict[str, str] = {
+    "allauthenticatedusers": "allAuthenticatedUsers",
+    "allusers": "allUsers",
+}
+_CANONICAL_PREFIXES: dict[str, str] = {
+    "user": "user",
+    "group": "group",
+    "serviceaccount": "serviceAccount",
+    "domain": "domain",
+}
 _USER_NOT_EXIST_RE = re.compile(
     r"User\s+([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})\s+does not exist\.?",
     re.IGNORECASE,
@@ -180,32 +191,81 @@ def _require_region(region: str | None = None) -> str:
 
 
 def normalize_iam_member(raw: str) -> str:
-    """Normalize 'alice@example.com' -> 'user:alice@example.com' and validate domain."""
+    """Normalize and validate an IAM principal for granting IAP access.
+
+    Accepts bare emails (normalized to ``user:``) as well as ``user:``, ``group:``,
+    ``serviceAccount:`` (preserving canonical camelCase), and ``domain:`` principals.
+    Rejects broad public principals (``allAuthenticatedUsers``, ``allUsers``).
+
+    When ``IAP_MANAGER_ALLOWED_DOMAINS`` is configured, it is enforced on ``user:``,
+    ``group:``, ``domain:``, and ``serviceAccount:`` grants; service account domains
+    (such as ``<project>.iam.gserviceaccount.com``) must be explicitly included in
+    ``IAP_MANAGER_ALLOWED_DOMAINS`` when the allowlist is enabled.
+    """
     settings = config.get_settings()
     token = raw.strip()
     if not token:
         raise ValueError("Member cannot be blank.")
 
+    if token.lower() in SPECIAL_IAM_PRINCIPALS:
+        canonical = SPECIAL_IAM_PRINCIPALS[token.lower()]
+        raise ValueError(f"Broad public principal '{canonical}' cannot be granted via IAP Manager.")
+
     if ":" in token:
-        prefix, address = token.split(":", 1)
-        prefix = prefix.strip().lower()
+        prefix_raw, address = token.split(":", 1)
+        prefix_key = prefix_raw.strip().lower()
         address = address.strip().lower()
+        canonical_prefix = _CANONICAL_PREFIXES.get(prefix_key)
+        if canonical_prefix is None:
+            raise ValueError(
+                f"Unsupported principal type '{prefix_raw.strip()}:'. "
+                "Only 'user:', 'group:', 'serviceAccount:', and 'domain:' are allowed."
+            )
+        prefix = canonical_prefix
     else:
         prefix = "user"
         address = token.lower()
 
-    if prefix not in ("user", "group"):
-        raise ValueError(
-            f"Unsupported principal type '{prefix}:'. Only 'user:' and 'group:' are allowed."
-        )
-    if not _EMAIL_RE.match(address):
-        raise ValueError(f"Invalid email address: '{address}'.")
+    if prefix == "domain":
+        if not _DOMAIN_RE.match(address):
+            raise ValueError(f"Invalid domain: '{address}'.")
+        domain = address
+    else:
+        if not _EMAIL_RE.match(address):
+            raise ValueError(f"Invalid email address: '{address}'.")
+        domain = address.split("@", 1)[1]
 
-    domain = address.split("@", 1)[1]
     if settings.allowed_domains and domain not in settings.allowed_domains:
         allowed = ", ".join(sorted(settings.allowed_domains))
         raise ValueError(f"Domain '@{domain}' is not permitted. Allowed domains: {allowed}.")
     return f"{prefix}:{address}"
+
+
+def normalize_iam_member_for_removal(raw: str) -> str:
+    """Normalize an IAM principal for revocation and anti-lockout comparison.
+
+    Preserves exact canonical casing for ``allAuthenticatedUsers`` and ``allUsers``
+    without adding a ``user:`` prefix, normalizes ``user:``, ``group:``,
+    ``serviceAccount:``, and ``domain:`` prefixes and lowercases their identifiers,
+    and prefixes bare email addresses with ``user:``.
+    """
+    token = raw.strip()
+    if not token:
+        raise ValueError("Member cannot be blank.")
+
+    special = SPECIAL_IAM_PRINCIPALS.get(token.lower())
+    if special is not None:
+        return special
+
+    if ":" in token:
+        prefix_raw, address = token.split(":", 1)
+        prefix_key = prefix_raw.strip().lower()
+        canonical_prefix = _CANONICAL_PREFIXES.get(prefix_key)
+        if canonical_prefix is not None:
+            return f"{canonical_prefix}:{address.strip().lower()}"
+        return token
+
+    return f"user:{token.lower()}"
 
 
 def _fetch_domain_mappings(
@@ -353,23 +413,29 @@ def mutate_iap_accessors(
     bindings: list[dict[str, Any]] = list(policy.get("bindings", []))
 
     preserved_bindings: list[dict[str, Any]] = []
-    current_set: set[str] = set()
+    original_members: set[str] = set()
     insert_index: int | None = None
+    unconditional_binding_count = 0
 
     for b in bindings:
         if b.get("role") == IAP_ACCESSOR_ROLE and not b.get("condition"):
+            unconditional_binding_count += 1
             if insert_index is None:
                 insert_index = len(preserved_bindings)
-            current_set.update(b.get("members", []))
+            original_members.update(b.get("members", []))
         else:
             preserved_bindings.append(b)
 
+    current_set = set(original_members)
     for m in add_members or ():
         current_set.add(m)
     for m in remove_members or ():
         current_set.discard(m)
 
     updated_members = sorted(current_set)
+    if current_set == original_members and unconditional_binding_count <= 1:
+        return updated_members
+
     if updated_members:
         canonical_binding: dict[str, Any] = {
             "role": IAP_ACCESSOR_ROLE,

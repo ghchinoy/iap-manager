@@ -169,7 +169,7 @@ def _sync_manager_access_to_self_app(
     if cfg.self_service and removed_managers:
         still_active_managers = store.all_designated_managers()
         revoke_from_self = [
-            gcp.normalize_iam_member(m)
+            gcp.normalize_iam_member_for_removal(m)
             for m in removed_managers
             if m.strip().lower() not in still_active_managers
         ]
@@ -420,19 +420,29 @@ def get_service_iap_access(
 
     cfg = get_settings()
     protected = _protected_iam_members(svc, caller.email)
-    super_set = {f"user:{a}" for a in cfg.super_admins}
-    manager_set = {f"user:{m}" for m in svc.managers}
+    super_set = {f"user:{a.strip().lower()}" for a in cfg.super_admins}
+    manager_set = {f"user:{m.strip().lower()}" for m in svc.managers}
 
     principals = []
     for member in iap_data["members"]:
-        kind, address = member.split(":", 1) if ":" in member else ("user", member)
-        domain = address.split("@", 1)[1].lower() if "@" in address else address.lower()
-        is_external = domain != cfg.internal_domain
+        canonical_member = gcp.normalize_iam_member_for_removal(member)
+        if member.lower() in gcp.SPECIAL_IAM_PRINCIPALS or ":" not in member:
+            kind = "special"
+            address = member
+            domain = ""
+            is_external = True
+        else:
+            kind, address = member.split(":", 1)
+            if kind.lower() == "domain":
+                domain = address.strip().lower()
+            else:
+                domain = address.split("@", 1)[1].lower() if "@" in address else ""
+            is_external = domain != cfg.internal_domain
 
         role_badge = "Accessor"
-        if member in super_set:
+        if canonical_member in super_set:
             role_badge = "Super Admin"
-        elif member in manager_set:
+        elif canonical_member in manager_set:
             role_badge = "Service Manager"
 
         principals.append(
@@ -443,7 +453,7 @@ def get_service_iap_access(
                 "domain": domain,
                 "is_external": is_external,
                 "role_badge": role_badge,
-                "protected": member in protected,
+                "protected": canonical_member in protected,
             }
         )
 
@@ -585,9 +595,10 @@ def remove_service_iap_access(
 
     to_remove: list[str] = []
     for raw in req.members:
-        norm = raw.strip()
-        if ":" not in norm:
-            norm = f"user:{norm.lower()}"
+        try:
+            norm = gcp.normalize_iam_member_for_removal(raw)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         if norm in protected:
             raise HTTPException(
                 status_code=400,
@@ -596,13 +607,44 @@ def remove_service_iap_access(
                     "and your own active account are protected against lockout."
                 ),
             )
-        to_remove.append(norm)
+        if norm not in to_remove:
+            to_remove.append(norm)
+
+    try:
+        iap_data = gcp.get_iap_accessors(svc.name, svc.region)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Failed to read IAP policy for '{svc.name}': {exc}",
+        ) from exc
+
+    live_by_canonical: dict[str, list[str]] = {}
+    for live_member in iap_data["members"]:
+        key = gcp.normalize_iam_member_for_removal(live_member)
+        live_by_canonical.setdefault(key, []).append(live_member)
+
+    actual_to_remove: list[str] = []
+    seen_removals: set[str] = set()
+    for req_member in to_remove:
+        for matched in live_by_canonical.get(req_member, ()):
+            if matched not in seen_removals:
+                seen_removals.add(matched)
+                actual_to_remove.append(matched)
+
+    if not actual_to_remove:
+        raise HTTPException(
+            status_code=404,
+            detail=(
+                f"None of the requested principal(s) currently have IAP access on "
+                f"'{svc.name}': {', '.join(to_remove)}."
+            ),
+        )
 
     try:
         updated = gcp.mutate_iap_accessors(
             service_name=svc.name,
             region=svc.region,
-            remove_members=to_remove,
+            remove_members=actual_to_remove,
         )
     except Exception as exc:
         raise HTTPException(
@@ -614,10 +656,10 @@ def remove_service_iap_access(
         actor=caller.real_email,
         service=svc.name,
         action="REVOKE_ACCESS",
-        target=", ".join(to_remove),
+        target=", ".join(actual_to_remove),
         detail=f"Revoked roles/iap.httpsResourceAccessor on {svc.name}",
     )
-    return {"service": svc.name, "removed": to_remove, "members": updated}
+    return {"service": svc.name, "removed": actual_to_remove, "members": updated}
 
 
 @app.get("/api/audit")
