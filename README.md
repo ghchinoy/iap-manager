@@ -17,6 +17,7 @@ A standalone, Identity-Aware Proxy (IAP) protected web control plane for delegat
 - [Usage & Core Workflows](#usage--core-workflows)
 - [Access & Delegation Model](#access--delegation-model)
 - [Built-in Security Guardrails](#built-in-security-guardrails)
+- [Runtime IAM & Trust Boundary](#runtime-iam--trust-boundary)
 - [Architecture](#architecture)
 - [Local Development & Testing](#local-development--testing)
 - [Configuration Reference](#configuration-reference)
@@ -54,7 +55,7 @@ On **outside-organization GCP projects**, two extra paper cuts show up immediate
 
 ### First-Time Deploy (Full Provisioning + Build)
 
-Run [`deploy.sh`](deploy.sh) to idempotently create the least-privilege runtime service account (`iap-manager-run`), grant it `roles/iap.admin` + `roles/run.viewer`, create the GCS state bucket (`gs://iap-manager-state-<PROJECT>`), build the container, and deploy `iap-manager` behind native Cloud Run IAP (`--iap`):
+Run [`deploy.sh`](deploy.sh) to idempotently create the dedicated runtime service account (`iap-manager-run`), provision scoped Cloud Run IAP custom roles (`iapManagerCloudRunAdmin` conditioned to Cloud Run services in `REGION` and read-only `iapManagerSettingsReader`) plus `roles/run.viewer`, create the versioned GCS state bucket (`gs://iap-manager-state-<PROJECT>`) with `roles/storage.objectUser` scoped to `state.json`, build the container, and deploy `iap-manager` behind native Cloud Run IAP (`--iap`). Re-running `deploy.sh` without `--skip-setup` on an existing deployment automatically migrates off legacy unconditional `roles/iap.admin` and `roles/storage.objectAdmin` bindings:
 
 ```bash
 git clone https://github.com/ghchinoy/iap-manager.git
@@ -149,6 +150,28 @@ For complete instructions, see [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md).
 3. **Two-Way Self-IAP Sync**: Promoting a user to Service Manager automatically grants them `roles/iap.httpsResourceAccessor` on `iap-manager` itself; demoting them automatically removes their `iap-manager` access if they no longer manage any enrolled service.
 4. **Internal-Domain Service Manager Policy**: While external domain accounts (e.g., `@gmail.com`) can be granted end-user **`Accessor`** access on services configured for Outside Org users, **only `@<INTERNAL_DOMAIN>` accounts can be designated as Service Managers** (enforced via `HTTP 422` in [`backend/main.py`](backend/main.py)).
 5. **Cryptographic IAP JWT Verification & Immutable Audit Trail**: When `IAP_MANAGER_REQUIRE_IAP=1`, every authenticated request must present a valid ES256-signed `X-Goog-IAP-JWT-Assertion` token verified against Google's IAP JWK keys, issuer (`https://cloud.google.com/iap`), expiration, and `IAP_MANAGER_IAP_AUDIENCE` (unsigned `X-Goog-Authenticated-User-Email` headers are ignored). Every `GRANT_ACCESS`, `REVOKE_ACCESS`, `ENROLL_SERVICE`, `REMOVE_SERVICE`, and `UPDATE_MANAGERS` action is logged with UTC timestamp, the verified IAP JWT `email` claim, and affected principals.
+
+---
+
+## Runtime IAM & Trust Boundary
+
+`deploy.sh` does **not** grant project-wide `roles/iap.admin` or bucket-wide `roles/storage.objectAdmin` to the runtime service account (`iap-manager-run`). Instead, it provisions narrowly scoped custom roles and IAM conditions:
+
+| Role | Scope & IAM Condition | Purpose |
+| :--- | :--- | :--- |
+| `projects/<PROJECT>/roles/iapManagerCloudRunAdmin` (`iap.webServices.getIamPolicy`, `iap.webServices.setIamPolicy`, `iap.web.updateSettings`) | Project binding with CEL condition:<br>`resource.service == "iap.googleapis.com" && resource.name.startsWith("projects/<PROJECT_NUMBER>/iap_web/cloud_run-<REGION>/services/")` | Read/write `roles/iap.httpsResourceAccessor` policies and attach custom OAuth settings on Cloud Run services in `REGION` only. Holds **zero** IAM write permissions on App Engine, Compute Engine backend services, IAP TCP tunnels, or Cloud Run services in other regions. |
+| `projects/<PROJECT>/roles/iapManagerSettingsReader` (`iap.web.getSettings`) | Project binding (read-only, unconditional) | Inspect inherited IAP OAuth settings across service, region, and project scopes (`get_iap_oauth_status`) without holding project-wide write permissions. |
+| `roles/run.viewer` | Project binding (read-only, unconditional) | List live Cloud Run services and read custom domain mappings when Super Admins browse services to enroll. |
+| `roles/storage.objectUser` | Bucket `gs://<BUCKET>` with CEL condition:<br>`resource.name == "projects/_/buckets/<BUCKET>/objects/state.json"` | Read and overwrite `state.json` only (no bucket/object IAM changes and no access to other objects). Object Versioning is enabled on `gs://<BUCKET>` so previous `state.json` revisions are preserved on overwrite. |
+| `roles/secretmanager.secretAccessor` *(optional)* | Per-secret bindings on `IAP_OAUTH_CLIENT_ID_SECRET` and `IAP_OAUTH_CLIENT_SECRET_SECRET` only | Read the configured OAuth client credentials when attaching custom OAuth on outside-org projects. |
+
+### Remaining Trust Boundary
+
+The `iapManagerCloudRunAdmin` conditional binding covers **all Cloud Run services in the configured `REGION`** (`projects/<PROJECT_NUMBER>/iap_web/cloud_run-<REGION>/services/`), including Cloud Run services in that region that have not yet been enrolled in `iap-manager`. This regional boundary is deliberate so Super Admins can enroll a new Cloud Run service from the web UI in 1 click without running additional `gcloud` IAM commands per service; per-service isolation within `REGION` is enforced by `iap-manager`'s application-layer enrollment and delegation controls.
+
+### Upgrading Existing Deployments
+
+If your project was previously deployed with unconditional `roles/iap.admin` or `roles/storage.objectAdmin`, re-run `./deploy.sh` **without** `--skip-setup`. The script creates the custom roles, applies the conditional bindings, enables GCS Object Versioning, and then automatically removes any legacy unconditional `roles/iap.admin` and `roles/storage.objectAdmin` bindings from `iap-manager-run`.
 
 ---
 

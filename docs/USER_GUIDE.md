@@ -172,10 +172,13 @@ PROJECT="<your-gcp-project-id>" \
 *(Or pin a specific tag from [Releases](https://github.com/ghchinoy/iap-manager/releases), e.g. `:v0.1.1`.)*
 
 ### Inspect or Back Up the State JSON
-All enrolled services, delegated managers, and audit logs live in a single JSON file in GCS:
+All enrolled services, delegated managers, and audit logs live in a single JSON file in GCS (`deploy.sh` enables Object Versioning on the bucket so previous `state.json` revisions are preserved on overwrite):
 ```bash
 # View current state
 gcloud storage cat "gs://iap-manager-state-<your-gcp-project-id>/state.json" | python3 -m json.tool
+
+# List archived versions of state.json
+gcloud storage ls -a "gs://iap-manager-state-<your-gcp-project-id>/state.json"
 
 # Back up locally
 gcloud storage cp "gs://iap-manager-state-<your-gcp-project-id>/state.json" ./state.backup.json
@@ -187,3 +190,42 @@ PROJECT="<your-gcp-project-id>" \
 SUPER_ADMINS="admin1@example.com,admin2@example.com" \
 ./deploy.sh --skip-setup
 ```
+
+---
+
+## 5. Runtime IAM Permissions, State Versioning & Trust Boundary
+
+`deploy.sh` provisions dedicated project custom roles and IAM conditions for the `iap-manager-run` runtime service account rather than granting project-wide `roles/iap.admin` or bucket-wide `roles/storage.objectAdmin`:
+
+- **Cloud Run IAP write role (`projects/<PROJECT>/roles/iapManagerCloudRunAdmin`)**:
+  - Permissions: `iap.webServices.getIamPolicy`, `iap.webServices.setIamPolicy`, `iap.web.updateSettings`.
+  - Bound with CEL condition:
+    ```text
+    resource.service == "iap.googleapis.com" && resource.name.startsWith("projects/<PROJECT_NUMBER>/iap_web/cloud_run-<REGION>/services/")
+    ```
+  - Prevents `iap-manager-run` from modifying IAP policies or settings on App Engine, Compute Engine backend services, IAP TCP tunnels, or Cloud Run services in other regions.
+- **Read-only IAP settings role (`projects/<PROJECT>/roles/iapManagerSettingsReader`)**:
+  - Permissions: `iap.web.getSettings` (unconditional project-level read-only binding).
+  - Allows `iap-manager` to inspect inherited OAuth settings across service, region, and project scopes without project-wide write permissions.
+- **Cloud Run service discovery (`roles/run.viewer`)**:
+  - Project-level read-only binding used to list live Cloud Run services and custom domain mappings during enrollment.
+- **Versioned GCS state bucket (`roles/storage.objectUser` on `state.json`)**:
+  - `deploy.sh` enables Object Versioning on `gs://<BUCKET>` and binds `roles/storage.objectUser` with CEL condition:
+    ```text
+    resource.name == "projects/_/buckets/<BUCKET>/objects/state.json"
+    ```
+  - Restricts GCS access to `state.json` only and preserves historical versions on overwrite.
+- **Optional Secret Manager access (`roles/secretmanager.secretAccessor`)**:
+  - Bound per-secret only to `IAP_OAUTH_CLIENT_ID_SECRET` and `IAP_OAUTH_CLIENT_SECRET_SECRET` when configured.
+
+### Remaining Trust Boundary
+
+Because `iapManagerCloudRunAdmin` is conditioned on the regional Cloud Run prefix (`projects/<PROJECT_NUMBER>/iap_web/cloud_run-<REGION>/services/`), `iap-manager-run` holds IAM permission to modify IAP policies and settings on **any Cloud Run service in the configured `REGION`**, including services not yet enrolled in `iap-manager`. Per-service isolation within that region is enforced by `iap-manager`'s application-layer enrollment and delegation controls so Super Admins can enroll new services from the web UI without running per-service `gcloud` IAM commands.
+
+### Migrating Existing Deployments
+
+On projects deployed with earlier versions of `deploy.sh` that granted unconditional `roles/iap.admin` or `roles/storage.objectAdmin`, re-run `deploy.sh` **without** `--skip-setup`:
+```bash
+PROJECT="<your-gcp-project-id>" ./deploy.sh
+```
+The script applies the scoped custom role bindings and bucket versioning first, then idempotently removes any legacy unconditional `roles/iap.admin` and `roles/storage.objectAdmin` bindings from `iap-manager-run`.

@@ -68,6 +68,8 @@ fi
 REGION="${REGION:-us-central1}"
 SERVICE="${SERVICE:-iap-manager}"
 SERVICE_ACCOUNT="${SERVICE_ACCOUNT:-iap-manager-run}"
+IAP_WRITE_ROLE_ID="${IAP_WRITE_ROLE_ID:-iapManagerCloudRunAdmin}"
+IAP_SETTINGS_READ_ROLE_ID="${IAP_SETTINGS_READ_ROLE_ID:-iapManagerSettingsReader}"
 BUCKET="${BUCKET:-${SERVICE}-state-${PROJECT}}"
 INTERNAL_DOMAIN="${INTERNAL_DOMAIN:-}"
 ALLOWED_DOMAINS="${ALLOWED_DOMAINS:-}"
@@ -119,6 +121,8 @@ fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SA_EMAIL="${SERVICE_ACCOUNT}@${PROJECT}.iam.gserviceaccount.com"
+IAP_WRITE_ROLE="projects/${PROJECT}/roles/${IAP_WRITE_ROLE_ID}"
+IAP_SETTINGS_READ_ROLE="projects/${PROJECT}/roles/${IAP_SETTINGS_READ_ROLE_ID}"
 IMAGE_REPO="${REGION}-docker.pkg.dev/${PROJECT}/cloud-run-source-deploy/${SERVICE}"
 
 step() { printf '\n\033[1;34m==>\033[0m %s\n' "$1"; }
@@ -138,6 +142,36 @@ retry_cmd() {
     (( i++ ))
   done
 }
+ensure_custom_role() {
+  local role_id="$1"
+  local title="$2"
+  local description="$3"
+  local permissions="$4"
+  local deleted_state=""
+  if deleted_state="$(gcloud iam roles describe "$role_id" --project "$PROJECT" --format='value(deleted)' 2>/dev/null)"; then
+    case "$deleted_state" in
+      [Tt][Rr][Uu][Ee])
+        note "undeleting custom role ${role_id}"
+        retry_cmd gcloud iam roles undelete "$role_id" --project "$PROJECT" --quiet >/dev/null
+        ;;
+    esac
+    retry_cmd gcloud iam roles update "$role_id" \
+      --project "$PROJECT" \
+      --title "$title" \
+      --description "$description" \
+      --permissions "$permissions" \
+      --stage=GA --quiet >/dev/null
+    note "updated custom role projects/${PROJECT}/roles/${role_id}"
+  else
+    retry_cmd gcloud iam roles create "$role_id" \
+      --project "$PROJECT" \
+      --title "$title" \
+      --description "$description" \
+      --permissions "$permissions" \
+      --stage=GA --quiet >/dev/null
+    note "created custom role projects/${PROJECT}/roles/${role_id}"
+  fi
+}
 
 PROJECT_NUMBER="$(gcloud projects describe "$PROJECT" --format='value(projectNumber)')"
 IAP_AUDIENCE="${IAP_AUDIENCE:-/projects/${PROJECT_NUMBER}/locations/${REGION}/services/${SERVICE}}"
@@ -146,7 +180,7 @@ note "Target project: ${PROJECT} (#${PROJECT_NUMBER}), region: ${REGION}, servic
 if [[ "$SETUP" == 1 ]]; then
   step "Enabling APIs"
   gcloud services enable \
-    run.googleapis.com cloudbuild.googleapis.com \
+    iam.googleapis.com run.googleapis.com cloudbuild.googleapis.com \
     iap.googleapis.com storage.googleapis.com artifactregistry.googleapis.com \
     --project "$PROJECT"
 
@@ -165,13 +199,50 @@ if [[ "$SETUP" == 1 ]]; then
     sleep 5
   fi
 
-  step "Granting Cloud Run Viewer & IAP Policy Admin to ${SA_EMAIL}"
-  for role in roles/run.viewer roles/iap.admin; do
-    retry_cmd gcloud projects add-iam-policy-binding "$PROJECT" \
+  step "Provisioning Cloud Run IAP custom IAM roles"
+  ensure_custom_role \
+    "$IAP_WRITE_ROLE_ID" \
+    "IAP Manager Cloud Run Admin" \
+    "Manage Cloud Run IAP IAM policies and IAP settings for iap-manager" \
+    "iap.webServices.getIamPolicy,iap.webServices.setIamPolicy,iap.web.updateSettings"
+  ensure_custom_role \
+    "$IAP_SETTINGS_READ_ROLE_ID" \
+    "IAP Manager Settings Reader" \
+    "Read IAP settings across project, region, and service scopes for iap-manager" \
+    "iap.web.getSettings"
+
+  step "Granting scoped runtime IAM roles to ${SA_EMAIL}"
+  retry_cmd gcloud projects add-iam-policy-binding "$PROJECT" \
+    --member "serviceAccount:${SA_EMAIL}" \
+    --role roles/run.viewer \
+    --condition=None --quiet >/dev/null
+  note "granted roles/run.viewer (project read-only)"
+
+  retry_cmd gcloud projects add-iam-policy-binding "$PROJECT" \
+    --member "serviceAccount:${SA_EMAIL}" \
+    --role "$IAP_SETTINGS_READ_ROLE" \
+    --condition=None --quiet >/dev/null
+  note "granted ${IAP_SETTINGS_READ_ROLE} (iap.web.getSettings; project/region/service read-only)"
+
+  IAP_WRITE_CONDITION_EXPR="resource.service == \"iap.googleapis.com\" && resource.name.startsWith(\"projects/${PROJECT_NUMBER}/iap_web/cloud_run-${REGION}/services/\")"
+  IAP_WRITE_CONDITION="expression=${IAP_WRITE_CONDITION_EXPR},title=Cloud Run IAP ${REGION} scope,description=Scope IAP write and policy permissions to Cloud Run services in ${REGION}"
+  retry_cmd gcloud projects add-iam-policy-binding "$PROJECT" \
+    --member "serviceAccount:${SA_EMAIL}" \
+    --role "$IAP_WRITE_ROLE" \
+    --condition="$IAP_WRITE_CONDITION" --quiet >/dev/null
+  note "granted ${IAP_WRITE_ROLE} (iap.webServices.getIamPolicy, iap.webServices.setIamPolicy, iap.web.updateSettings)"
+  note "  condition: ${IAP_WRITE_CONDITION_EXPR}"
+
+  if gcloud projects get-iam-policy "$PROJECT" \
+      --flatten="bindings[]" \
+      --filter="bindings.role=roles/iap.admin AND bindings.members=\"serviceAccount:${SA_EMAIL}\" AND -bindings.condition:*" \
+      --format="value(bindings.role)" 2>/dev/null | grep -q '^roles/iap.admin$'; then
+    retry_cmd gcloud projects remove-iam-policy-binding "$PROJECT" \
       --member "serviceAccount:${SA_EMAIL}" \
-      --role "$role" \
-      --condition None --quiet >/dev/null
-  done
+      --role roles/iap.admin \
+      --condition=None --quiet >/dev/null
+    note "removed legacy unconditional roles/iap.admin binding from ${SA_EMAIL}"
+  fi
 
   if [[ -z "$PREBUILT_IMAGE" ]]; then
     step "Artifact Registry: ${REGION}-docker.pkg.dev/${PROJECT}/cloud-run-source-deploy"
@@ -192,9 +263,28 @@ if [[ "$SETUP" == 1 ]]; then
   else
     note "already exists"
   fi
+  retry_cmd gcloud storage buckets update "gs://${BUCKET}" \
+    --project "$PROJECT" --versioning --quiet >/dev/null
+  note "object versioning enabled on gs://${BUCKET}"
+
+  STATE_BLOB_CONDITION_EXPR="resource.name == \"projects/_/buckets/${BUCKET}/objects/state.json\""
+  STATE_BLOB_CONDITION="expression=${STATE_BLOB_CONDITION_EXPR},title=State file only,description=Scope state bucket object access to state.json"
   retry_cmd gcloud storage buckets add-iam-policy-binding "gs://${BUCKET}" \
     --member "serviceAccount:${SA_EMAIL}" \
-    --role roles/storage.objectAdmin --quiet >/dev/null
+    --role roles/storage.objectUser \
+    --condition="$STATE_BLOB_CONDITION" --quiet >/dev/null
+  note "granted roles/storage.objectUser on gs://${BUCKET} (condition: ${STATE_BLOB_CONDITION_EXPR})"
+
+  if gcloud storage buckets get-iam-policy "gs://${BUCKET}" \
+      --flatten="bindings[]" \
+      --filter="bindings.role=roles/storage.objectAdmin AND bindings.members=\"serviceAccount:${SA_EMAIL}\" AND -bindings.condition:*" \
+      --format="value(bindings.role)" 2>/dev/null | grep -q '^roles/storage.objectAdmin$'; then
+    retry_cmd gcloud storage buckets remove-iam-policy-binding "gs://${BUCKET}" \
+      --member "serviceAccount:${SA_EMAIL}" \
+      --role roles/storage.objectAdmin \
+      --condition=None --quiet >/dev/null
+    note "removed legacy unconditional roles/storage.objectAdmin binding from gs://${BUCKET}"
+  fi
 fi
 
 if [[ -n "$PREBUILT_IMAGE" ]]; then
@@ -288,7 +378,8 @@ fi
 
 step "Done"
 note "URL:             $(url_of "$SERVICE")"
+note "Runtime SA:      ${SA_EMAIL} (Cloud Run IAP in ${REGION})"
 note "Super Admin:     ${SUPER_ADMINS}"
 note "Internal Domain: ${INTERNAL_DOMAIN}"
 note "IAP Access:      ${IAP_MEMBERS}"
-note "State Bucket:    gs://${BUCKET}"
+note "State Bucket:    gs://${BUCKET} (versioning enabled; state.json scoped)"
