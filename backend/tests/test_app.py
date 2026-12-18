@@ -343,8 +343,15 @@ def test_oauth_diagnostics_and_super_admin_attachment(
 
 
 class _FakeJwkResponse:
-    def __init__(self, payload: dict[str, Any]) -> None:
-        self.status = 200
+    def __init__(
+        self,
+        payload: dict[str, Any],
+        *,
+        status: int = 200,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        self.status = status
+        self.headers = headers or {}
         self.data = json.dumps(payload).encode("utf-8")
 
 
@@ -642,3 +649,103 @@ def test_get_me_exposes_internal_domain_and_manager_validation_uses_it(
     )
     assert invalid_acme.status_code == 422
     assert "colleague@acme.com" in invalid_acme.json()["detail"]
+
+
+def _make_jwk_entry(private_key: ec.EllipticCurvePrivateKey, kid: str) -> dict[str, Any]:
+    pub_jwk: dict[str, Any] = json.loads(
+        pyjwt.algorithms.ECAlgorithm.to_jwk(private_key.public_key())
+    )
+    pub_jwk["kid"] = kid
+    pub_jwk["alg"] = "ES256"
+    pub_jwk["use"] = "sig"
+    return pub_jwk
+
+
+def test_iap_jwk_cache_reuses_keys_respects_max_age_and_handles_key_rotation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    audience = "/projects/123456789012/locations/us-central1/services/iap-manager"
+    key_v1 = ec.generate_private_key(ec.SECP256R1())
+    key_v2 = ec.generate_private_key(ec.SECP256R1())
+
+    now = [1000.0]
+    fetch_count = [0]
+    active_keys: list[dict[str, Any]] = [_make_jwk_entry(key_v1, "iap-key-v1")]
+    response_headers = {"Cache-Control": "public, max-age=300"}
+
+    def fake_inner(url: str, method: str = "GET", **kwargs: Any) -> _FakeJwkResponse:
+        del kwargs
+        assert url == auth.IAP_CERTS_URL
+        assert method == "GET"
+        fetch_count[0] += 1
+        return _FakeJwkResponse({"keys": list(active_keys)}, headers=response_headers)
+
+    cached_transport = auth._CachedIapRequest(
+        fake_inner,
+        min_refresh_interval=60.0,
+        clock=lambda: now[0],
+    )
+    monkeypatch.setenv("IAP_MANAGER_REQUIRE_IAP", "1")
+    monkeypatch.setenv("IAP_MANAGER_IAP_AUDIENCE", audience)
+    config.get_settings.cache_clear()
+    monkeypatch.setattr(auth, "_get_iap_request", lambda: cached_transport)
+
+    client = TestClient(main.app)
+    token_v1 = _sign_iap_jwt(key_v1, email="admin@example.com", audience=audience, kid="iap-key-v1")
+
+    # First request fetches JWK set; subsequent requests within max-age reuse cached keys
+    assert client.get("/api/me", headers={"X-Goog-IAP-JWT-Assertion": token_v1}).status_code == 200
+    assert client.get("/api/me", headers={"X-Goog-IAP-JWT-Assertion": token_v1}).status_code == 200
+    assert fetch_count[0] == 1
+
+    # Unknown kid within min_refresh_interval does not trigger a refetch flood
+    forged_kid_token = _sign_iap_jwt(
+        key_v2, email="admin@example.com", audience=audience, kid="unknown-kid"
+    )
+    now[0] += 10.0
+    assert (
+        client.get("/api/me", headers={"X-Goog-IAP-JWT-Assertion": forged_kid_token}).status_code
+        == 401
+    )
+    assert fetch_count[0] == 1
+
+    # After min_refresh_interval, a rotated signing key triggers one refresh and succeeds
+    active_keys.append(_make_jwk_entry(key_v2, "iap-key-v2"))
+    token_v2 = _sign_iap_jwt(key_v2, email="admin@example.com", audience=audience, kid="iap-key-v2")
+    now[0] += 60.0
+    res_v2 = client.get("/api/me", headers={"X-Goog-IAP-JWT-Assertion": token_v2})
+    assert res_v2.status_code == 200
+    assert res_v2.json()["real_email"] == "admin@example.com"
+    assert fetch_count[0] == 2
+
+    # Advancing past max-age=300 expires the cache and triggers a fresh fetch
+    now[0] += 301.0
+    assert client.get("/api/me", headers={"X-Goog-IAP-JWT-Assertion": token_v2}).status_code == 200
+    assert fetch_count[0] == 3
+
+
+def test_iap_jwk_cache_skips_non_200_and_no_store_responses() -> None:
+    now = [100.0]
+    responses = [
+        _FakeJwkResponse({"error": "unavailable"}, status=503),
+        _FakeJwkResponse({"keys": []}, status=200, headers={"Cache-Control": "no-store"}),
+        _FakeJwkResponse({"keys": []}, status=200, headers={"Cache-Control": "public, max-age=60"}),
+    ]
+    calls = [0]
+
+    def fake_inner(url: str, method: str = "GET", **kwargs: Any) -> _FakeJwkResponse:
+        del url, method, kwargs
+        resp = responses[calls[0]]
+        calls[0] += 1
+        return resp
+
+    cached = auth._CachedIapRequest(fake_inner, clock=lambda: now[0])
+
+    # 503 response is not cached
+    assert cached(auth.IAP_CERTS_URL).status == 503
+    # no-store response is not cached
+    assert cached(auth.IAP_CERTS_URL).status == 200
+    # max-age=60 response IS cached
+    assert cached(auth.IAP_CERTS_URL).status == 200
+    assert cached(auth.IAP_CERTS_URL).status == 200
+    assert calls[0] == 3

@@ -17,15 +17,22 @@
 from __future__ import annotations
 
 import logging
+import re
+import threading
+import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import lru_cache
+from http import HTTPStatus
+from typing import Any
 
 import jwt as pyjwt
 from fastapi import Header, HTTPException
 from google.auth import exceptions as google_auth_exceptions
+from google.auth import transport as google_transport
 from google.auth.transport import requests as google_requests
 from google.oauth2 import id_token
-from jwt.exceptions import PyJWTError
+from jwt.exceptions import PyJWKClientError, PyJWTError
 
 from backend import config
 
@@ -35,6 +42,11 @@ _IAP_PREFIX = "accounts.google.com:"
 IAP_CERTS_URL = "https://www.gstatic.com/iap/verify/public_key-jwk"
 IAP_ISSUER = "https://cloud.google.com/iap"
 _EXPECTED_ALG = "ES256"
+IAP_CERTS_DEFAULT_TTL_SECONDS = 3600.0
+IAP_CERTS_MAX_TTL_SECONDS = 86400.0
+IAP_CERTS_MIN_REFRESH_INTERVAL_SECONDS = 60.0
+_CACHE_CONTROL_MAX_AGE_RE = re.compile(r"(?:^|,)\s*max-age\s*=\s*(\d+)", re.IGNORECASE)
+_CACHE_CONTROL_NO_CACHE_RE = re.compile(r"(?:^|,)\s*(?:no-cache|no-store)\b", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -47,10 +59,137 @@ class Caller:
     real_super_admin: bool
 
 
+@dataclass(frozen=True)
+class _CachedResponse:
+    """Cached HTTP response with monotonic expiration and fetch timestamps."""
+
+    response: Any
+    expires_at: float
+    fetched_at: float
+
+
+class _CachedIapRequest(google_transport.Request):
+    """Thread-safe TTL-caching wrapper around a Google Auth HTTP transport."""
+
+    def __init__(
+        self,
+        inner: Callable[..., Any] | None = None,
+        *,
+        default_ttl: float = IAP_CERTS_DEFAULT_TTL_SECONDS,
+        max_ttl: float = IAP_CERTS_MAX_TTL_SECONDS,
+        min_refresh_interval: float = IAP_CERTS_MIN_REFRESH_INTERVAL_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        """Initialize the caching transport wrapper.
+
+        Args:
+            inner: Underlying Google Auth request callable; defaults to a reused
+                ``google.auth.transport.requests.Request`` session.
+            default_ttl: Fallback cache TTL in seconds when ``Cache-Control`` is absent.
+            max_ttl: Upper bound in seconds for any cached response TTL.
+            min_refresh_interval: Minimum seconds between forced cache invalidations
+                triggered by an unknown JWT ``kid`` (protects against key-rotation outages
+                without allowing forged-``kid`` refetch floods).
+            clock: Monotonic clock callable used for TTL calculations.
+        """
+        self._inner: Callable[..., Any] = inner if inner is not None else google_requests.Request()
+        self._default_ttl = default_ttl
+        self._max_ttl = max_ttl
+        self._min_refresh_interval = min_refresh_interval
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._cache: dict[str, _CachedResponse] = {}
+        self._last_fetch: dict[str, float] = {}
+
+    def _extract_ttl(self, headers: Mapping[str, str] | None) -> float:
+        """Parse ``Cache-Control`` max-age from headers, falling back to ``default_ttl``."""
+        if not headers:
+            return min(self._default_ttl, self._max_ttl)
+        cache_control = ""
+        for key, value in headers.items():
+            if key.lower() == "cache-control":
+                cache_control = value
+                break
+        if not cache_control:
+            return min(self._default_ttl, self._max_ttl)
+        if _CACHE_CONTROL_NO_CACHE_RE.search(cache_control):
+            return 0.0
+        match = _CACHE_CONTROL_MAX_AGE_RE.search(cache_control)
+        if match:
+            return min(float(int(match.group(1))), self._max_ttl)
+        return min(self._default_ttl, self._max_ttl)
+
+    def __call__(
+        self,
+        url: str,
+        method: str = "GET",
+        body: bytes | None = None,
+        headers: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Return a cached GET response while fresh, otherwise fetch from the inner transport."""
+        if method.upper() != "GET" or body is not None:
+            return self._inner(
+                url, method=method, body=body, headers=headers, timeout=timeout, **kwargs
+            )
+
+        now = self._clock()
+        with self._lock:
+            entry = self._cache.get(url)
+            if entry is not None and now < entry.expires_at:
+                return entry.response
+
+        response = self._inner(
+            url, method=method, body=body, headers=headers, timeout=timeout, **kwargs
+        )
+
+        if getattr(response, "status", None) == HTTPStatus.OK:
+            ttl = self._extract_ttl(getattr(response, "headers", None))
+            fetched_at = self._clock()
+            with self._lock:
+                self._last_fetch[url] = fetched_at
+                if ttl > 0:
+                    self._cache[url] = _CachedResponse(
+                        response=response,
+                        expires_at=fetched_at + ttl,
+                        fetched_at=fetched_at,
+                    )
+                else:
+                    self._cache.pop(url, None)
+
+        return response
+
+    def invalidate_for_refresh(self, url: str) -> bool:
+        """Invalidate a cached URL if enough time has elapsed since the last fetch.
+
+        Args:
+            url: Target certificate URL to invalidate.
+
+        Returns:
+            True when a cached entry was invalidated and a single retry fetch is permitted.
+        """
+        now = self._clock()
+        with self._lock:
+            if url not in self._cache:
+                return False
+            last_fetch = self._last_fetch.get(url, float("-inf"))
+            if now - last_fetch < self._min_refresh_interval:
+                return False
+            self._cache.pop(url, None)
+            return True
+
+    def clear(self) -> None:
+        """Clear all cached responses and refresh timestamps."""
+        with self._lock:
+            self._cache.clear()
+            self._last_fetch.clear()
+
+
 @lru_cache(maxsize=1)
-def _get_iap_request() -> google_requests.Request:
-    """Return a process-level Google Auth HTTP transport for IAP JWK fetching."""
-    return google_requests.Request()
+def _get_iap_request() -> _CachedIapRequest:
+    """Return a process-level TTL-caching Google Auth HTTP transport for IAP JWK fetching."""
+    return _CachedIapRequest(google_requests.Request())
 
 
 def verify_iap_jwt(iap_jwt: str | None, expected_audience: str) -> str:
@@ -105,13 +244,37 @@ def verify_iap_jwt(iap_jwt: str | None, expected_audience: str) -> str:
             detail="Invalid IAP JWT assertion.",
         )
 
+    iap_request = _get_iap_request()
     try:
         claims = id_token.verify_token(
             token,
-            _get_iap_request(),
+            iap_request,
             audience=audience,
             certs_url=IAP_CERTS_URL,
         )
+    except PyJWKClientError as exc:
+        if isinstance(iap_request, _CachedIapRequest) and iap_request.invalidate_for_refresh(
+            IAP_CERTS_URL
+        ):
+            try:
+                claims = id_token.verify_token(
+                    token,
+                    iap_request,
+                    audience=audience,
+                    certs_url=IAP_CERTS_URL,
+                )
+            except (ValueError, google_auth_exceptions.GoogleAuthError, PyJWTError) as retry_exc:
+                log.warning("IAP JWT verification failed after JWK refresh: %s", retry_exc)
+                raise HTTPException(
+                    status_code=401,
+                    detail="Invalid IAP JWT assertion.",
+                ) from retry_exc
+        else:
+            log.warning("IAP JWT verification failed: %s", exc)
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid IAP JWT assertion.",
+            ) from exc
     except (ValueError, google_auth_exceptions.GoogleAuthError, PyJWTError) as exc:
         log.warning("IAP JWT verification failed: %s", exc)
         raise HTTPException(

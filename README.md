@@ -101,6 +101,8 @@ Once the IAM roles and state bucket exist, skip infrastructure setup and deploy 
 PROJECT=<your-gcp-project-id> ./deploy.sh --skip-setup
 ```
 
+> **Upgrading an existing deployment without `deploy.sh`:** If you update an existing Cloud Run service directly via `gcloud run deploy --image` (without re-running `deploy.sh`), make sure `IAP_MANAGER_IAP_AUDIENCE=/projects/<PROJECT_NUMBER>/locations/<REGION>/services/<SERVICE>` is set alongside `IAP_MANAGER_REQUIRE_IAP=1`; otherwise authenticated requests will fail closed with HTTP `401`.
+
 ---
 
 ## Usage & Core Workflows
