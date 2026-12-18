@@ -8,6 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-18
+
+### Security
+- Defaulted `IAP_MANAGER_REQUIRE_IAP` to `1` (fail-closed) and blocked local dev auth bypass (`IAP_MANAGER_REQUIRE_IAP=0`) automatically when running on Cloud Run (`K_SERVICE` set), unless explicitly overridden with `IAP_MANAGER_ALLOW_CLOUD_RUN_DEV_BYPASS=1` (#26).
+- Restricted Super Admin `X-Impersonate-User` preview mode strictly to read-only HTTP methods (`GET`, `HEAD`, `OPTIONS`), returning HTTP `403` on all mutating endpoints, and anchored `_protected_iam_members` anti-lockout guards to `caller.real_email` (#26).
+- Scoped `super_admins`, `known_managers`, and `protected_services` in `GET /api/me` to real Super Admins (returning `[]` for non-admin callers) and removed Super Admin email enumeration from HTTP `403` responses (#26).
+
+### Changed
+- Auto-derived `IAP_MANAGER_IAP_AUDIENCE` as `/projects/<PROJECT_NUMBER>/locations/<REGION>/services/<SERVICE>` when unset (preserving explicit overrides and fail-closed HTTP `401` behavior if metadata is missing), eliminating image-only upgrade breakage on Cloud Run (#26).
+- Switched `Dockerfile` `CMD` to JSON-array form (`sh -c "exec uvicorn ..."`) to satisfy Docker Buildx `JSONArgsRecommended` while preserving `exec` signal forwarding and `${PORT}` expansion.
+
 ## [0.2.0] - 2026-12-17
 
 _Upgrade notice: When `IAP_MANAGER_REQUIRE_IAP=1`, `IAP_MANAGER_IAP_AUDIENCE` is now required (set automatically by `deploy.sh`). Existing Cloud Run deployments upgraded by container image alone must set `IAP_MANAGER_IAP_AUDIENCE=/projects/<PROJECT_NUMBER>/locations/<REGION>/services/<SERVICE>` or requests will fail closed with HTTP 401._
@@ -62,7 +73,8 @@ _Initial public release._
 - Hardened multi-stage `Dockerfile` with OS package security upgrades (`apt-get upgrade -y`), deterministic `npm ci` builds, non-root runtime user, and separated development test dependencies (`requirements-dev.txt`).
 - Excluded local agent and issue-tracker state directories from `.gitignore` and `.gcloudignore`.
 
-[Unreleased]: https://github.com/ghchinoy/iap-manager/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/ghchinoy/iap-manager/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/ghchinoy/iap-manager/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/ghchinoy/iap-manager/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/ghchinoy/iap-manager/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/ghchinoy/iap-manager/releases/tag/v0.1.0
