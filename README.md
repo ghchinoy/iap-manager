@@ -63,7 +63,7 @@ chmod +x deploy.sh
 PROJECT=<your-gcp-project-id> ./deploy.sh
 ```
 
-By default, `SUPER_ADMINS` and initial `IAP_MEMBERS` default to your active `gcloud` account. You can override any setting via environment variables:
+By default, `SUPER_ADMINS` and initial `IAP_MEMBERS` default to your active `gcloud` account, and `INTERNAL_DOMAIN` is automatically derived from the domain of the first `SUPER_ADMINS` email. You can override any setting via environment variables:
 
 ```bash
 PROJECT=<your-gcp-project-id> \
@@ -217,7 +217,7 @@ All environment variables are documented in [`.env.example`](.env.example):
 | `GOOGLE_CLOUD_REGION` | `us-central1` | Cloud Run region. |
 | `IAP_MANAGER_SERVICE` | `iap-manager` | Cloud Run service name of `iap-manager` for automatic Service Manager IAP sync. |
 | `IAP_MANAGER_SUPER_ADMINS` | *(empty)* | Comma-separated emails with full control over all services and enrollment (defaults to active `gcloud` account in `deploy.sh`). |
-| `IAP_MANAGER_INTERNAL_DOMAIN` | `example.com` | Primary organization domain; **only** users in this domain can be made Service Managers. |
+| `IAP_MANAGER_INTERNAL_DOMAIN` | Derived from first `SUPER_ADMINS` email (fallback: `example.com`) | Primary organization domain; **only** users in this domain can be made Service Managers. In `deploy.sh`, automatically derived from `SUPER_ADMINS` unless `INTERNAL_DOMAIN` is explicitly set. |
 | `IAP_MANAGER_ALLOWED_DOMAINS` | *(empty — all allowed)* | Optional comma-separated allowlist for IAP Accessor domains. Leave empty to permit external domains (`@gmail.com`, etc.). |
 | `IAP_MANAGER_PROTECTED_SERVICES` | *(empty)* | Optional comma-separated list of enrolled service names that cannot be unenrolled from the UI or API. |
 | `IAP_MANAGER_BUCKET` | *(empty — local `./data/state.json`)* | GCS bucket storing `state.json` (set automatically to `iap-manager-state-<PROJECT>` by `deploy.sh`). |
@@ -243,6 +243,8 @@ make verify
 git tag -a v0.2.0 -m "Release v0.2.0"
 git push origin main --tags
 ```
+
+> **One-time GHCR visibility setup (maintainers & forks):** GitHub Container Registry creates new personal container packages as **private** by default. After pushing your first release tag, open the `iap-manager` package settings in GitHub Packages (**Package settings → Danger Zone → Change visibility → Public**) so unauthenticated `docker pull` and `./deploy.sh --image` commands succeed. The release workflow verifies anonymous pull access before creating the GitHub Release and will fail until the package is public.
 
 ---
 

@@ -51,6 +51,7 @@ jobs:
             org.opencontainers.image.title=Cloud Run IAP Access Manager
             org.opencontainers.image.description=Delegated Identity-Aware Proxy access control plane for Google Cloud Run services
             org.opencontainers.image.licenses=Apache-2.0
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
 
       - name: Build and push container image
         uses: docker/build-push-action@v7
@@ -62,6 +63,57 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Verify anonymous GHCR pull
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+
+          OWNER="$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')"
+          TOKEN_URL="https://ghcr.io/token?service=ghcr.io&scope=repository:${OWNER}/iap-manager:pull"
+          MANIFEST_URL="https://ghcr.io/v2/${OWNER}/iap-manager/manifests/${GITHUB_REF_NAME}"
+
+          print_visibility_help() {
+            cat >&2 <<EOF
+          ERROR: Anonymous pull verification failed for ghcr.io/${OWNER}/iap-manager:${GITHUB_REF_NAME}.
+          GHCR creates personal container packages as private by default, which breaks zero-build deploys.
+
+          To make this package public:
+            1. Open https://github.com/${GITHUB_REPOSITORY} -> Packages -> iap-manager (or https://github.com/users/${OWNER}/packages/container/iap-manager/settings).
+            2. Go to Package settings -> Danger Zone -> Change visibility -> Public.
+            3. Re-run this release workflow job.
+          EOF
+          }
+
+          TOKEN_BODY="$(mktemp)"
+          trap 'rm -f "$TOKEN_BODY"' EXIT
+
+          TOKEN_STATUS="$(curl -sS -o "$TOKEN_BODY" -w '%{http_code}' "$TOKEN_URL")"
+          if [[ "$TOKEN_STATUS" != "200" ]]; then
+            echo "GHCR anonymous token request returned HTTP ${TOKEN_STATUS}: ${TOKEN_URL}" >&2
+            print_visibility_help
+            exit 1
+          fi
+
+          TOKEN="$(jq -r '.token // empty' "$TOKEN_BODY")"
+          if [[ -z "$TOKEN" ]]; then
+            echo "GHCR anonymous token response did not include a token." >&2
+            print_visibility_help
+            exit 1
+          fi
+
+          MANIFEST_STATUS="$(curl -sS -I -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer ${TOKEN}" \
+            -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json" \
+            "$MANIFEST_URL")"
+          if [[ "$MANIFEST_STATUS" != "200" ]]; then
+            echo "GHCR anonymous manifest HEAD request returned HTTP ${MANIFEST_STATUS}: ${MANIFEST_URL}" >&2
+            print_visibility_help
+            exit 1
+          fi
+
+          echo "Verified anonymous GHCR pull for ghcr.io/${OWNER}/iap-manager:${GITHUB_REF_NAME} (HTTP 200)."
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
