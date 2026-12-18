@@ -23,7 +23,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from backend import config, gcp, main
+from backend import config, gcp, main, store
 
 
 @pytest.fixture(autouse=True)
@@ -335,3 +335,164 @@ def test_oauth_diagnostics_and_super_admin_attachment(
     assert res_sm.status_code == 200
     assert res_sm.json()["oauth_status"]["client_id"] == "sm-client-id"
     assert attached["client_secret"] == "sm-secret-val"
+
+
+def test_iam_sync_partial_failure_isolation_and_warnings(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client = TestClient(main.app)
+    _enroll_demo_app(client)
+
+    calls: list[tuple[str, list[str], list[str]]] = []
+
+    def partially_failing_mutate(
+        service_name: str,
+        region: str | None = None,
+        add_members: Sequence[str] | None = None,
+        remove_members: Sequence[str] | None = None,
+    ) -> list[str]:
+        del region
+        adds = list(add_members or ())
+        rems = list(remove_members or ())
+        calls.append((service_name, adds, rems))
+        if service_name == "demo-app":
+            raise RuntimeError("target IAM permission denied")
+        return adds
+
+    monkeypatch.setattr(gcp, "mutate_iap_accessors", partially_failing_mutate)
+
+    with caplog.at_level("WARNING", logger=main.log.name):
+        res = client.put(
+            "/api/services/demo-app/managers",
+            json={"managers": ["new-manager@example.com"]},
+            headers=_as("admin@example.com"),
+        )
+
+    assert res.status_code == 200
+    body = res.json()
+    assert body["service"]["name"] == "demo-app"
+    assert len(body["sync_warnings"]) == 1
+    assert "demo-app" in body["sync_warnings"][0]
+    assert "target IAM permission denied" in body["sync_warnings"][0]
+    assert any("target IAM permission denied" in r.message for r in caplog.records)
+
+    # All three isolated IAM sync steps ran despite target-service failure:
+    # 1a target grant (failed), 1b self-app grant, 2 self-app demoted-manager revocation
+    assert len(calls) == 3
+    assert calls[0][0] == "demo-app"
+    assert calls[1][0] == "iap-manager"
+    assert "user:new-manager@example.com" in calls[1][1]
+    assert calls[2][0] == "iap-manager"
+    assert calls[2][2] == ["user:manager@example.com"]
+
+
+def test_iam_sync_skips_self_service_when_empty_without_warnings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = TestClient(main.app)
+    cfg = config.get_settings()
+    monkeypatch.setattr(cfg, "self_service", "")
+
+    called_services: list[str] = []
+
+    def tracking_mutate(
+        service_name: str,
+        region: str | None = None,
+        add_members: Sequence[str] | None = None,
+        remove_members: Sequence[str] | None = None,
+    ) -> list[str]:
+        del region, add_members, remove_members
+        called_services.append(service_name)
+        return []
+
+    monkeypatch.setattr(gcp, "mutate_iap_accessors", tracking_mutate)
+
+    res = client.post(
+        "/api/services",
+        json={"name": "demo-app", "region": "us-central1", "managers": ["manager@example.com"]},
+        headers=_as("admin@example.com"),
+    )
+    assert res.status_code == 200
+    assert res.json()["sync_warnings"] == []
+    assert called_services == ["demo-app"]
+
+
+def test_reenroll_service_revokes_dropped_managers_from_self_app() -> None:
+    client = TestClient(main.app)
+    _enroll_demo_app(client)
+
+    # Confirm manager@example.com has access on iap-manager after initial enrollment
+    self_before = gcp.get_iap_accessors("iap-manager")["members"]
+    assert "user:manager@example.com" in self_before
+
+    # Re-enroll demo-app dropping manager@example.com
+    reenroll = client.post(
+        "/api/services",
+        json={
+            "name": "demo-app",
+            "region": "us-central1",
+            "description": "Updated Demo",
+            "managers": [],
+        },
+        headers=_as("admin@example.com"),
+    )
+    assert reenroll.status_code == 200
+    assert reenroll.json()["sync_warnings"] == []
+
+    # Dropped manager is revoked from iap-manager
+    self_after = gcp.get_iap_accessors("iap-manager")["members"]
+    assert "user:manager@example.com" not in self_after
+
+    # Audit log records UPDATE_MANAGERS for re-enrollment and ENROLL_SERVICE for initial
+    audit_entries = client.get("/api/audit", headers=_as("admin@example.com")).json()["entries"]
+    assert audit_entries[0]["action"] == "UPDATE_MANAGERS"
+    assert audit_entries[1]["action"] == "ENROLL_SERVICE"
+
+
+def test_enroll_service_validates_region_and_allows_empty_default() -> None:
+    client = TestClient(main.app)
+
+    for bad_region in [
+        "us-central1/services/evil",
+        "../europe-west1",
+        "US-CENTRAL1",
+        "us_central1",
+        "us-central",
+    ]:
+        res = client.post(
+            "/api/services",
+            json={"name": "demo-app", "region": bad_region, "managers": []},
+            headers=_as("admin@example.com"),
+        )
+        assert res.status_code == 422
+
+    # Empty region falls back to configured default region and succeeds
+    ok = client.post(
+        "/api/services",
+        json={"name": "demo-app", "region": "   ", "managers": []},
+        headers=_as("admin@example.com"),
+    )
+    assert ok.status_code == 200
+    assert ok.json()["service"]["region"] == "us-central1"
+    assert ok.json()["sync_warnings"] == []
+
+
+def test_audit_ids_remain_unique_past_200_entries_in_same_second(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(store, "utcnow_iso", lambda: "2026-12-17T00:00:00Z")
+
+    for i in range(215):
+        store.store.record_audit(
+            actor="admin@example.com",
+            service="demo-app",
+            action="GRANT_ACCESS",
+            target=f"user:u{i}@example.com",
+        )
+
+    entries = store.store.list_audit()
+    assert len(entries) == 200
+    ids = [e["id"] for e in entries]
+    assert len(set(ids)) == 200
+    assert all(eid.startswith("aud-") and len(eid) == 36 for eid in ids)

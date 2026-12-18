@@ -124,7 +124,7 @@ def _sync_manager_access_to_self_app(
     target_region: str,
     new_managers: list[str],
     removed_managers: list[str] | None = None,
-) -> None:
+) -> list[str]:
     """Synchronize Service Manager IAP access on target and self services.
 
     1. Ensure every designated Service Manager has roles/iap.httpsResourceAccessor on
@@ -132,45 +132,63 @@ def _sync_manager_access_to_self_app(
     2. If a manager is demoted and no longer manages ANY service in `iap-manager`,
        automatically remove their IAP access from `iap-manager` (while leaving their
        Accessor access on the target service untouched).
+
+    Returns a list of user-facing warning messages for any IAM mutation that failed.
     """
     cfg = get_settings()
-    try:
-        iam_to_add = [gcp.normalize_iam_member(m) for m in new_managers if m and m.strip()]
-        if iam_to_add:
-            # 1a. Ensure they can access the target service itself
+    warnings: list[str] = []
+    iam_to_add = [gcp.normalize_iam_member(m) for m in new_managers if m and m.strip()]
+
+    if iam_to_add:
+        # 1a. Ensure they can access the target service itself
+        try:
             gcp.mutate_iap_accessors(
                 service_name=target_service,
                 region=target_region,
                 add_members=iam_to_add,
             )
-            # 1b. Ensure they can log into iap-manager itself
-            if cfg.self_service:
+        except Exception as exc:  # noqa: BLE001 — best-effort target-IAP sync must not fail enrollment
+            msg = f"Failed to grant IAP access on '{target_service}' to managers: {exc}"
+            log.warning(msg)
+            warnings.append(msg)
+
+        # 1b. Ensure they can log into iap-manager itself
+        if cfg.self_service:
+            try:
                 gcp.mutate_iap_accessors(
                     service_name=cfg.self_service,
                     region=cfg.region,
                     add_members=iam_to_add,
                 )
+            except Exception as exc:  # noqa: BLE001 — best-effort self-IAP sync must not fail enrollment
+                msg = f"Failed to grant login access on '{cfg.self_service}' to managers: {exc}"
+                log.warning(msg)
+                warnings.append(msg)
 
-        # 2. If anyone was demoted and no longer manages any service, revoke from iap-manager
-        if cfg.self_service and removed_managers:
-            still_active_managers = store.all_designated_managers()
-            revoke_from_self = [
-                gcp.normalize_iam_member(m)
-                for m in removed_managers
-                if m.strip().lower() not in still_active_managers
-            ]
-            if revoke_from_self:
+    # 2. If anyone was demoted and no longer manages any service, revoke from iap-manager
+    if cfg.self_service and removed_managers:
+        still_active_managers = store.all_designated_managers()
+        revoke_from_self = [
+            gcp.normalize_iam_member(m)
+            for m in removed_managers
+            if m.strip().lower() not in still_active_managers
+        ]
+        if revoke_from_self:
+            try:
                 gcp.mutate_iap_accessors(
                     service_name=cfg.self_service,
                     region=cfg.region,
                     remove_members=revoke_from_self,
                 )
-    except Exception as exc:  # noqa: BLE001 — best-effort self-IAP sync must not fail enrollment
-        log.info(
-            "Best-effort sync of manager access onto %s skipped: %s",
-            cfg.self_service,
-            exc,
-        )
+            except Exception as exc:  # noqa: BLE001 — best-effort self-IAP revocation must not fail update
+                msg = (
+                    f"Failed to revoke login access on '{cfg.self_service}' "
+                    f"for removed managers: {exc}"
+                )
+                log.warning(msg)
+                warnings.append(msg)
+
+    return warnings
 
 
 @app.get("/api/health")
@@ -308,24 +326,29 @@ def enroll_service(
     if not re.match(r"^[a-z0-9-]+$", name):
         raise HTTPException(status_code=422, detail="Invalid Cloud Run service name.")
 
+    region = req.region.strip() or get_settings().region
+    if not re.fullmatch(r"[a-z]+-[a-z]+[0-9]+", region):
+        raise HTTPException(status_code=422, detail="Invalid Cloud Run region.")
+
     cleaned_managers = [
         _validate_service_manager_email(raw_m) for raw_m in req.managers if raw_m.strip()
     ]
 
-    svc = store.upsert_service(
+    svc, previous_managers = store.upsert_service(
         name=name,
-        region=req.region.strip() or get_settings().region,
+        region=region,
         description=req.description.strip(),
         managers=cleaned_managers,
         actor=caller.real_email,
-        is_new=store.get_service(name) is None,
     )
-    _sync_manager_access_to_self_app(
+    removed = sorted(set(previous_managers) - set(svc.managers))
+    sync_warnings = _sync_manager_access_to_self_app(
         target_service=svc.name,
         target_region=svc.region,
         new_managers=svc.managers,
+        removed_managers=removed,
     )
-    return {"service": svc.__dict__}
+    return {"service": svc.__dict__, "sync_warnings": sync_warnings}
 
 
 @app.put("/api/services/{service_name}/managers")
@@ -339,27 +362,25 @@ def update_service_managers(
     if existing is None:
         raise HTTPException(status_code=404, detail=f"Service '{service_name}' is not enrolled.")
 
-    previous_managers = set(existing.managers)
     cleaned_managers = [
         _validate_service_manager_email(raw_m) for raw_m in req.managers if raw_m.strip()
     ]
 
-    svc = store.upsert_service(
+    svc, previous_managers = store.upsert_service(
         name=service_name,
         region=existing.region,
         description=existing.description,
         managers=cleaned_managers,
         actor=caller.real_email,
-        is_new=False,
     )
-    removed = sorted(previous_managers - set(svc.managers))
-    _sync_manager_access_to_self_app(
+    removed = sorted(set(previous_managers) - set(svc.managers))
+    sync_warnings = _sync_manager_access_to_self_app(
         target_service=svc.name,
         target_region=svc.region,
         new_managers=svc.managers,
         removed_managers=removed,
     )
-    return {"service": svc.__dict__}
+    return {"service": svc.__dict__, "sync_warnings": sync_warnings}
 
 
 @app.delete("/api/services/{service_name}")

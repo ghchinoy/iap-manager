@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import uuid
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
@@ -187,9 +188,12 @@ class StateStore:
         description: str,
         managers: Sequence[str],
         actor: str,
-        is_new: bool = True,
-    ) -> ManagedService:
-        """Create or update an enrolled service and record an audit log entry."""
+    ) -> tuple[ManagedService, list[str]]:
+        """Create or update an enrolled service and record an audit log entry.
+
+        Returns a tuple of ``(service, previous_managers)`` computed atomically
+        under the store lock.
+        """
         settings = config.get_settings()
         clean_managers = sorted(
             {m.strip().lower() for m in managers if m.strip()} | set(settings.super_admins)
@@ -197,7 +201,11 @@ class StateStore:
         with _LOCK:
             raw = self._load_raw()
             services = raw.setdefault("services", {})
+            is_new = name not in services
             existing = services.get(name, {})
+            previous_managers = sorted(
+                {m.strip().lower() for m in existing.get("managers", []) if m.strip()}
+            )
             svc = ManagedService(
                 name=name,
                 region=region or settings.region,
@@ -218,7 +226,7 @@ class StateStore:
                 detail=f"Managers set to: {', '.join(clean_managers)}",
             )
             self._save_raw(raw)
-            return svc
+            return svc, previous_managers
 
     def remove_service(self, name: str, actor: str) -> bool:
         """Remove an enrolled service from the catalog and record an audit entry."""
@@ -272,16 +280,16 @@ class StateStore:
         detail: str,
     ) -> None:
         logs = raw.setdefault("audit_log", [])
-        entry = {
-            "id": f"aud-{len(logs) + 1}-{int(datetime.now(UTC).timestamp())}",
-            "timestamp": utcnow_iso(),
-            "actor": actor,
-            "service": service,
-            "action": action,
-            "target": target,
-            "detail": detail,
-        }
-        logs.insert(0, entry)
+        entry = AuditEntry(
+            id=f"aud-{uuid.uuid4().hex}",
+            timestamp=utcnow_iso(),
+            actor=actor,
+            service=service,
+            action=action,
+            target=target,
+            detail=detail,
+        )
+        logs.insert(0, asdict(entry))
         raw["audit_log"] = logs[:_MAX_AUDIT_ENTRIES]
 
     def list_audit(self, allowed_services: set[str] | None = None) -> list[dict[str, Any]]:
