@@ -148,7 +148,7 @@ For complete instructions, see [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md).
 2. **Anti-Lockout Protection**: Super Admins, designated Service Managers for a service, and the currently signed-in user are marked **`Protected`** and cannot be revoked from IAP access.
 3. **Two-Way Self-IAP Sync**: Promoting a user to Service Manager automatically grants them `roles/iap.httpsResourceAccessor` on `iap-manager` itself; demoting them automatically removes their `iap-manager` access if they no longer manage any enrolled service.
 4. **Internal-Domain Service Manager Policy**: While external domain accounts (e.g., `@gmail.com`) can be granted end-user **`Accessor`** access on services configured for Outside Org users, **only `@<INTERNAL_DOMAIN>` accounts can be designated as Service Managers** (enforced via `HTTP 422` in [`backend/main.py`](backend/main.py)).
-5. **Immutable Audit Trail**: Every `GRANT_ACCESS`, `REVOKE_ACCESS`, `ENROLL_SERVICE`, `REMOVE_SERVICE`, and `UPDATE_MANAGERS` action is logged with UTC timestamp, the real authenticated IAP caller (`X-Goog-Authenticated-User-Email`), and affected principals.
+5. **Cryptographic IAP JWT Verification & Immutable Audit Trail**: When `IAP_MANAGER_REQUIRE_IAP=1`, every authenticated request must present a valid ES256-signed `X-Goog-IAP-JWT-Assertion` token verified against Google's IAP JWK keys, issuer (`https://cloud.google.com/iap`), expiration, and `IAP_MANAGER_IAP_AUDIENCE` (unsigned `X-Goog-Authenticated-User-Email` headers are ignored). Every `GRANT_ACCESS`, `REVOKE_ACCESS`, `ENROLL_SERVICE`, `REMOVE_SERVICE`, and `UPDATE_MANAGERS` action is logged with UTC timestamp, the verified IAP JWT `email` claim, and affected principals.
 
 ---
 
@@ -221,7 +221,8 @@ All environment variables are documented in [`.env.example`](.env.example):
 | `IAP_MANAGER_ALLOWED_DOMAINS` | *(empty — all allowed)* | Optional comma-separated allowlist for IAP Accessor domains. Leave empty to permit external domains (`@gmail.com`, etc.). |
 | `IAP_MANAGER_PROTECTED_SERVICES` | *(empty)* | Optional comma-separated list of enrolled service names that cannot be unenrolled from the UI or API. |
 | `IAP_MANAGER_BUCKET` | *(empty — local `./data/state.json`)* | GCS bucket storing `state.json` (set automatically to `iap-manager-state-<PROJECT>` by `deploy.sh`). |
-| `IAP_MANAGER_REQUIRE_IAP` | `0` | Set to `1` in production to reject requests missing `X-Goog-Authenticated-User-Email`. |
+| `IAP_MANAGER_REQUIRE_IAP` | `0` | Set to `1` in production to require and cryptographically verify `X-Goog-IAP-JWT-Assertion` (ignoring unsigned `X-Goog-Authenticated-User-Email` headers). |
+| `IAP_MANAGER_IAP_AUDIENCE` | *(empty)* | Expected IAP JWT `aud` claim when `IAP_MANAGER_REQUIRE_IAP=1` (e.g., `/projects/<PROJECT_NUMBER>/locations/<REGION>/services/<SERVICE>`; configured automatically by `deploy.sh`). Fails closed with HTTP 401 if empty while `IAP_MANAGER_REQUIRE_IAP=1`. |
 | `IAP_MANAGER_DEV_EMAIL` | `dev@example.com` | Fallback caller identity when `IAP_MANAGER_REQUIRE_IAP=0`. |
 | `IAP_MANAGER_OAUTH_CLIENT_ID_SECRET` | *(empty)* | Optional Secret Manager secret name holding a custom Web OAuth Client ID (enables 1-click UI attachment on outside-org projects). |
 | `IAP_MANAGER_OAUTH_CLIENT_SECRET_SECRET` | *(empty)* | Optional Secret Manager secret name holding the corresponding OAuth Client Secret. |

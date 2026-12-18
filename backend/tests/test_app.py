@@ -16,14 +16,19 @@
 
 from __future__ import annotations
 
+import json
+import logging
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+import jwt as pyjwt
 import pytest
+from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi.testclient import TestClient
 
-from backend import config, gcp, main, store
+from backend import auth, config, gcp, main, store
 
 
 @pytest.fixture(autouse=True)
@@ -496,6 +501,250 @@ def test_audit_ids_remain_unique_past_200_entries_in_same_second(
     ids = [e["id"] for e in entries]
     assert len(set(ids)) == 200
     assert all(eid.startswith("aud-") and len(eid) == 36 for eid in ids)
+
+
+class _FakeJwkResponse:
+    def __init__(self, payload: dict[str, Any]) -> None:
+        self.status = 200
+        self.data = json.dumps(payload).encode("utf-8")
+
+
+def _setup_iap_jwks(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    audience: str = "/projects/123456789012/locations/us-central1/services/iap-manager",
+    kid: str = "iap-test-key-1",
+) -> tuple[ec.EllipticCurvePrivateKey, str]:
+    """Configure strict IAP JWT verification with an ephemeral ES256 keypair."""
+    private_key = ec.generate_private_key(ec.SECP256R1())
+    pub_jwk: dict[str, Any] = json.loads(
+        pyjwt.algorithms.ECAlgorithm.to_jwk(private_key.public_key())
+    )
+    pub_jwk["kid"] = kid
+    pub_jwk["alg"] = "ES256"
+    pub_jwk["use"] = "sig"
+    jwks_payload = {"keys": [pub_jwk]}
+
+    def fake_request(url: str, method: str = "GET", **kwargs: Any) -> _FakeJwkResponse:
+        del kwargs
+        assert url == auth.IAP_CERTS_URL
+        assert method == "GET"
+        return _FakeJwkResponse(jwks_payload)
+
+    monkeypatch.setenv("IAP_MANAGER_REQUIRE_IAP", "1")
+    monkeypatch.setenv("IAP_MANAGER_IAP_AUDIENCE", audience)
+    config.get_settings.cache_clear()
+    monkeypatch.setattr(auth, "_get_iap_request", lambda: fake_request)
+    return private_key, audience
+
+
+def _sign_iap_jwt(
+    private_key: ec.EllipticCurvePrivateKey,
+    *,
+    email: str = "admin@example.com",
+    audience: str = "/projects/123456789012/locations/us-central1/services/iap-manager",
+    issuer: str = auth.IAP_ISSUER,
+    exp_offset: int | None = 300,
+    kid: str = "iap-test-key-1",
+) -> str:
+    now = int(time.time())
+    payload: dict[str, Any] = {
+        "iss": issuer,
+        "aud": audience,
+        "iat": now,
+        "sub": f"accounts.google.com:{email}",
+        "email": email,
+    }
+    if exp_offset is not None:
+        payload["exp"] = now + exp_offset
+    return pyjwt.encode(payload, private_key, algorithm="ES256", headers={"kid": kid})
+
+
+def test_iap_jwt_valid_token_ignores_unsigned_header_and_records_verified_audit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    private_key, audience = _setup_iap_jwks(monkeypatch)
+    client = TestClient(main.app)
+
+    admin_jwt = _sign_iap_jwt(private_key, email="admin@example.com", audience=audience)
+    # Even if an attacker sends a conflicting unsigned header, the verified JWT email wins
+    res_me = client.get(
+        "/api/me",
+        headers={
+            "X-Goog-IAP-JWT-Assertion": admin_jwt,
+            "X-Goog-Authenticated-User-Email": "accounts.google.com:spoofed@example.com",
+        },
+    )
+    assert res_me.status_code == 200
+    assert res_me.json()["real_email"] == "admin@example.com"
+    assert res_me.json()["is_super_admin"] is True
+
+    # Enroll demo-app and perform access grant + revoke using a verified manager JWT
+    enroll = client.post(
+        "/api/services",
+        json={
+            "name": "demo-app",
+            "region": "us-central1",
+            "description": "Demo Application",
+            "managers": ["manager@example.com"],
+        },
+        headers={"X-Goog-IAP-JWT-Assertion": admin_jwt},
+    )
+    assert enroll.status_code == 200
+
+    manager_jwt = _sign_iap_jwt(private_key, email="manager@example.com", audience=audience)
+    add_res = client.post(
+        "/api/services/demo-app/access/add",
+        json={"members": ["alice@example.com"]},
+        headers={
+            "X-Goog-IAP-JWT-Assertion": manager_jwt,
+            "X-Goog-Authenticated-User-Email": "accounts.google.com:admin@example.com",
+        },
+    )
+    assert add_res.status_code == 200
+
+    rem_res = client.post(
+        "/api/services/demo-app/access/remove",
+        json={"members": ["alice@example.com"]},
+        headers={"X-Goog-IAP-JWT-Assertion": manager_jwt},
+    )
+    assert rem_res.status_code == 200
+
+    audit_entries = client.get(
+        "/api/audit", headers={"X-Goog-IAP-JWT-Assertion": admin_jwt}
+    ).json()["entries"]
+    grant_entry = next(e for e in audit_entries if e["action"] == "GRANT_ACCESS")
+    revoke_entry = next(e for e in audit_entries if e["action"] == "REVOKE_ACCESS")
+    assert grant_entry["actor"] == "manager@example.com"
+    assert revoke_entry["actor"] == "manager@example.com"
+
+
+def test_iap_jwt_rejects_unsigned_header_spoofing_and_missing_token_but_allows_health(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _setup_iap_jwks(monkeypatch)
+    client = TestClient(main.app)
+
+    # /api/health must remain accessible without IAP headers for Docker HEALTHCHECK
+    health = client.get("/api/health")
+    assert health.status_code == 200
+    assert health.json()["status"] == "ok"
+
+    # Forged X-Goog-Authenticated-User-Email without signed JWT must be rejected across routes
+    spoof_headers = _as("admin@example.com")
+    for path in ("/api/me", "/api/services", "/api/catalog/cloud-run", "/api/audit"):
+        assert client.get(path, headers=spoof_headers).status_code == 401
+        assert client.get(path).status_code == 401
+
+
+def test_iap_jwt_fails_closed_when_audience_unset(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    private_key, _ = _setup_iap_jwks(monkeypatch, audience="")
+    client = TestClient(main.app)
+    token = _sign_iap_jwt(private_key, email="admin@example.com")
+
+    with caplog.at_level(logging.ERROR, logger="backend.auth"):
+        res = client.get("/api/me", headers={"X-Goog-IAP-JWT-Assertion": token})
+
+    assert res.status_code == 401
+    assert "IAP_MANAGER_IAP_AUDIENCE" in caplog.text
+
+
+def test_iap_jwt_rejects_invalid_signature_expired_wrong_audience_issuer_and_alg(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    private_key, audience = _setup_iap_jwks(monkeypatch)
+    other_key = ec.generate_private_key(ec.SECP256R1())
+    client = TestClient(main.app)
+
+    # 1. Invalid signature (signed with untrusted ES256 key)
+    bad_sig = _sign_iap_jwt(other_key, email="admin@example.com", audience=audience)
+    assert client.get("/api/me", headers={"X-Goog-IAP-JWT-Assertion": bad_sig}).status_code == 401
+
+    # 2. Expired token
+    expired = _sign_iap_jwt(
+        private_key, email="admin@example.com", audience=audience, exp_offset=-60
+    )
+    assert client.get("/api/me", headers={"X-Goog-IAP-JWT-Assertion": expired}).status_code == 401
+
+    # 3. Missing exp claim
+    no_exp = _sign_iap_jwt(
+        private_key, email="admin@example.com", audience=audience, exp_offset=None
+    )
+    assert client.get("/api/me", headers={"X-Goog-IAP-JWT-Assertion": no_exp}).status_code == 401
+
+    # 4. Wrong audience
+    wrong_aud = _sign_iap_jwt(
+        private_key,
+        email="admin@example.com",
+        audience="/projects/999999999999/locations/us-central1/services/other",
+    )
+    assert client.get("/api/me", headers={"X-Goog-IAP-JWT-Assertion": wrong_aud}).status_code == 401
+
+    # 5. Wrong issuer
+    wrong_iss = _sign_iap_jwt(
+        private_key,
+        email="admin@example.com",
+        audience=audience,
+        issuer="https://accounts.google.com",
+    )
+    assert client.get("/api/me", headers={"X-Goog-IAP-JWT-Assertion": wrong_iss}).status_code == 401
+
+    # 6. Non-ES256 algorithm (e.g. HS256)
+    hs256_token = pyjwt.encode(
+        {
+            "iss": auth.IAP_ISSUER,
+            "aud": audience,
+            "exp": int(time.time()) + 300,
+            "email": "admin@example.com",
+        },
+        "shared-secret-key-for-test-only-32bytes",
+        algorithm="HS256",
+        headers={"kid": "iap-test-key-1"},
+    )
+    assert (
+        client.get("/api/me", headers={"X-Goog-IAP-JWT-Assertion": hs256_token}).status_code == 401
+    )
+
+
+def test_iap_jwt_preserves_super_admin_impersonation_only_after_verification(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    private_key, audience = _setup_iap_jwks(monkeypatch)
+    client = TestClient(main.app)
+
+    admin_jwt = _sign_iap_jwt(private_key, email="admin@example.com", audience=audience)
+    res_admin = client.get(
+        "/api/me",
+        headers={
+            "X-Goog-IAP-JWT-Assertion": admin_jwt,
+            "X-Impersonate-User": "manager@example.com",
+        },
+    )
+    assert res_admin.status_code == 200
+    body = res_admin.json()
+    assert body["real_email"] == "admin@example.com"
+    assert body["real_super_admin"] is True
+    assert body["email"] == "manager@example.com"
+    assert body["is_super_admin"] is False
+
+    # Non-Super Admin cannot impersonate a Super Admin
+    manager_jwt = _sign_iap_jwt(private_key, email="manager@example.com", audience=audience)
+    res_mgr = client.get(
+        "/api/me",
+        headers={
+            "X-Goog-IAP-JWT-Assertion": manager_jwt,
+            "X-Impersonate-User": "admin@example.com",
+        },
+    )
+    assert res_mgr.status_code == 200
+    mgr_body = res_mgr.json()
+    assert mgr_body["real_email"] == "manager@example.com"
+    assert mgr_body["email"] == "manager@example.com"
+    assert mgr_body["is_super_admin"] is False
+    assert mgr_body["real_super_admin"] is False
 
 
 def test_internal_domain_derivation_and_override(monkeypatch: pytest.MonkeyPatch) -> None:
