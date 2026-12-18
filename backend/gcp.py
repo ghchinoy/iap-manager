@@ -19,6 +19,7 @@ from __future__ import annotations
 import base64
 import logging
 import re
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 from http import HTTPStatus
@@ -32,6 +33,8 @@ from backend import config
 log = logging.getLogger(__name__)
 
 IAP_ACCESSOR_ROLE = "roles/iap.httpsResourceAccessor"
+_CLOUD_PLATFORM_SCOPES = ("https://www.googleapis.com/auth/cloud-platform",)
+_IAM_POLICY_VERSION = 3
 _EMAIL_RE = re.compile(r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$")
 _USER_NOT_EXIST_RE = re.compile(
     r"User\s+([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})\s+does not exist\.?",
@@ -95,9 +98,85 @@ class CloudRunServiceInfo:
     custom_domains: tuple[str, ...] = ()
 
 
+@dataclass
+class _SessionCacheState:
+    credentials: Any | None = None
+    generation: int = 0
+
+
+_CREDENTIALS_LOCK = threading.Lock()
+_SESSION_CACHE = _SessionCacheState()
+_THREAD_LOCAL = threading.local()
+
+
+def _get_credentials() -> tuple[Any, int]:
+    with _CREDENTIALS_LOCK:
+        if _SESSION_CACHE.credentials is None:
+            credentials, _ = google.auth.default(scopes=list(_CLOUD_PLATFORM_SCOPES))
+            _SESSION_CACHE.credentials = credentials
+        return _SESSION_CACHE.credentials, _SESSION_CACHE.generation
+
+
+def clear_session_cache() -> None:
+    """Clear cached GCP credentials and thread-local HTTP sessions (primarily for tests)."""
+    with _CREDENTIALS_LOCK:
+        _SESSION_CACHE.credentials = None
+        _SESSION_CACHE.generation += 1
+
+    session: AuthorizedSession | None = getattr(_THREAD_LOCAL, "session", None)
+    if session is not None:
+        close = getattr(session, "close", None)
+        if callable(close):
+            close()
+        _THREAD_LOCAL.session = None
+        _THREAD_LOCAL.generation = None
+
+
 def _session() -> AuthorizedSession:
-    credentials, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
-    return AuthorizedSession(credentials)  # type: ignore[no-untyped-call]
+    session: AuthorizedSession | None = getattr(_THREAD_LOCAL, "session", None)
+    session_gen: int | None = getattr(_THREAD_LOCAL, "generation", None)
+    if session is not None and session_gen == _SESSION_CACHE.generation:
+        return session
+
+    if session is not None:
+        close = getattr(session, "close", None)
+        if callable(close):
+            close()
+
+    credentials, generation = _get_credentials()
+    new_session: AuthorizedSession = AuthorizedSession(credentials)  # type: ignore[no-untyped-call]
+    _THREAD_LOCAL.session = new_session
+    _THREAD_LOCAL.generation = generation
+    return new_session
+
+
+def _require_project(project: str | None = None) -> str:
+    settings = config.get_settings()
+    raw = settings.project if project is None else project
+    value = raw.strip()
+    if not value:
+        raise ValueError(
+            "GCP project ID is not configured. Set GOOGLE_CLOUD_PROJECT (or GCP_PROJECT_ID)."
+        )
+    return value
+
+
+def _require_project_number(project_number: str | None = None) -> str:
+    settings = config.get_settings()
+    raw = settings.project_number if project_number is None else project_number
+    value = raw.strip()
+    if not value:
+        raise ValueError("GCP project number is not configured. Set GOOGLE_CLOUD_PROJECT_NUMBER.")
+    return value
+
+
+def _require_region(region: str | None = None) -> str:
+    settings = config.get_settings()
+    raw = settings.region if region is None else region
+    value = raw.strip()
+    if not value:
+        raise ValueError("GCP region is not configured. Set GOOGLE_CLOUD_REGION.")
+    return value
 
 
 def normalize_iam_member(raw: str) -> str:
@@ -160,9 +239,8 @@ def list_project_cloud_run_services(
     project: str | None = None, region: str | None = None
 ) -> list[CloudRunServiceInfo]:
     """Query Cloud Run Admin API v2 for all services in the project/region."""
-    settings = config.get_settings()
-    proj = project or settings.project
-    reg = region or settings.region
+    proj = _require_project(project)
+    reg = _require_region(region)
     url = f"https://run.googleapis.com/v2/projects/{proj}/locations/{reg}/services"
 
     sess = _session()
@@ -218,11 +296,15 @@ def _iap_resource_url(project_number: str, region: str, service_name: str, metho
 
 def get_iap_accessors(service_name: str, region: str | None = None) -> dict[str, Any]:
     """Fetch current roles/iap.httpsResourceAccessor members for a Cloud Run service."""
-    settings = config.get_settings()
-    reg = region or settings.region
-    url = _iap_resource_url(settings.project_number, reg, service_name, "getIamPolicy")
+    project_number = _require_project_number()
+    reg = _require_region(region)
+    url = _iap_resource_url(project_number, reg, service_name, "getIamPolicy")
     sess = _session()
-    resp = sess.post(url, json={}, timeout=20)
+    resp = sess.post(
+        url,
+        json={"options": {"requestedPolicyVersion": _IAM_POLICY_VERSION}},
+        timeout=20,
+    )
     if resp.status_code != HTTPStatus.OK:
         raise RuntimeError(
             f"IAP getIamPolicy failed for {service_name} ({resp.status_code}): {resp.text[:300]}"
@@ -248,15 +330,21 @@ def mutate_iap_accessors(
 ) -> list[str]:
     """Atomically add/remove members on roles/iap.httpsResourceAccessor for a service.
 
-    Strictly preserves all other role bindings (such as roles/iap.admin) and passes
-    the policy etag so concurrent changes cannot clobber each other.
+    Strictly preserves all other role bindings (such as roles/iap.admin) and conditional
+    bindings, consolidates any duplicate unconditional accessor bindings, and passes the
+    policy etag so concurrent changes cannot clobber each other.
     """
-    settings = config.get_settings()
-    reg = region or settings.region
+    project_number = _require_project_number()
+    reg = _require_region(region)
+    get_url = _iap_resource_url(project_number, reg, service_name, "getIamPolicy")
+    set_url = _iap_resource_url(project_number, reg, service_name, "setIamPolicy")
     sess = _session()
 
-    get_url = _iap_resource_url(settings.project_number, reg, service_name, "getIamPolicy")
-    resp = sess.post(get_url, json={}, timeout=20)
+    resp = sess.post(
+        get_url,
+        json={"options": {"requestedPolicyVersion": _IAM_POLICY_VERSION}},
+        timeout=20,
+    )
     if resp.status_code != HTTPStatus.OK:
         raise RuntimeError(
             f"IAP getIamPolicy failed for {service_name} ({resp.status_code}): {resp.text[:300]}"
@@ -264,29 +352,40 @@ def mutate_iap_accessors(
     policy = resp.json()
     bindings: list[dict[str, Any]] = list(policy.get("bindings", []))
 
-    target_binding: dict[str, Any] | None = None
+    preserved_bindings: list[dict[str, Any]] = []
+    current_set: set[str] = set()
+    insert_index: int | None = None
+
     for b in bindings:
         if b.get("role") == IAP_ACCESSOR_ROLE and not b.get("condition"):
-            target_binding = b
-            break
+            if insert_index is None:
+                insert_index = len(preserved_bindings)
+            current_set.update(b.get("members", []))
+        else:
+            preserved_bindings.append(b)
 
-    if target_binding is None:
-        target_binding = {"role": IAP_ACCESSOR_ROLE, "members": []}
-        bindings.append(target_binding)
-
-    current_set = set(target_binding.get("members", []))
     for m in add_members or ():
         current_set.add(m)
     for m in remove_members or ():
         current_set.discard(m)
 
     updated_members = sorted(current_set)
-    target_binding["members"] = updated_members
-    # Remove empty binding if no members remain
-    policy["bindings"] = [b for b in bindings if b.get("members")]
-    policy["version"] = max(int(policy.get("version", 1)), 1)
+    if updated_members:
+        canonical_binding: dict[str, Any] = {
+            "role": IAP_ACCESSOR_ROLE,
+            "members": updated_members,
+        }
+        if insert_index is None:
+            preserved_bindings.append(canonical_binding)
+        else:
+            preserved_bindings.insert(insert_index, canonical_binding)
 
-    set_url = _iap_resource_url(settings.project_number, reg, service_name, "setIamPolicy")
+    policy["bindings"] = [b for b in preserved_bindings if b.get("members")]
+    policy["version"] = max(
+        int(policy.get("version") or _IAM_POLICY_VERSION),
+        _IAM_POLICY_VERSION,
+    )
+
     set_resp = sess.post(set_url, json={"policy": policy}, timeout=20)
     if set_resp.status_code != HTTPStatus.OK:
         raise RuntimeError(
@@ -322,16 +421,17 @@ def _iap_settings_url(
 def get_iap_oauth_status(service_name: str, region: str | None = None) -> dict[str, Any]:
     """Inspect IAP OAuth client settings across service, region, and project scopes."""
     settings = config.get_settings()
-    reg = region or settings.region
-    if not settings.project_number:
+    project_number = settings.project_number.strip()
+    reg = (settings.region if region is None else region).strip()
+    if not project_number:
         return {"configured": False, "client_id": "", "scope": "unknown"}
 
     sess = _session()
-    scopes = [
-        ("service", _iap_settings_url(settings.project_number, reg, service_name)),
-        ("region", _iap_settings_url(settings.project_number, reg)),
-        ("project", _iap_settings_url(settings.project_number)),
-    ]
+    scopes: list[tuple[str, str]] = []
+    if reg:
+        scopes.append(("service", _iap_settings_url(project_number, reg, service_name)))
+        scopes.append(("region", _iap_settings_url(project_number, reg)))
+    scopes.append(("project", _iap_settings_url(project_number)))
     any_ok = False
     for scope_name, url in scopes:
         try:
@@ -359,8 +459,7 @@ def get_iap_oauth_status(service_name: str, region: str | None = None) -> dict[s
 
 def read_secret_latest(secret_name: str, project: str | None = None) -> str:
     """Read the latest version of a Secret Manager secret via REST API."""
-    settings = config.get_settings()
-    proj = project or settings.project
+    proj = _require_project(project)
     url = (
         f"https://secretmanager.googleapis.com/v1/projects/{proj}"
         f"/secrets/{secret_name}/versions/latest:access"
@@ -382,18 +481,29 @@ def set_iap_oauth_client(
     region: str | None = None,
 ) -> dict[str, Any]:
     """Attach a custom OAuth client ID and secret to a Cloud Run service's IAP settings."""
-    settings = config.get_settings()
-    reg = region or settings.region
-    resource_name = _iap_resource_name(settings.project_number, reg, service_name)
+    project_number = _require_project_number()
+    reg = _require_region(region)
+    resource_name = _iap_resource_name(project_number, reg, service_name)
     url = f"https://iap.googleapis.com/v1/{resource_name}:iapSettings"
     sess = _session()
 
     # Preserve any existing IAP settings via GET-merge-PATCH without updateMask
     # (Cloud IAP v1 rejects updateMask for oauthSettings on Cloud Run services).
-    existing: dict[str, Any] = {}
     get_resp = sess.get(url, timeout=15)
     if get_resp.status_code == HTTPStatus.OK:
-        existing = get_resp.json()
+        existing: dict[str, Any] = get_resp.json()
+    elif get_resp.status_code == HTTPStatus.NOT_FOUND:
+        existing = {}
+    else:
+        log.error(
+            "IAP getIapSettings failed for %s (%s): %s",
+            service_name,
+            get_resp.status_code,
+            get_resp.text[:300],
+        )
+        raise RuntimeError(
+            f"IAP getIapSettings failed for {service_name} ({get_resp.status_code}): {get_resp.text[:300]}"
+        )
 
     access_settings = dict(existing.get("accessSettings") or {})
     oauth_settings = dict(access_settings.get("oauthSettings") or {})
