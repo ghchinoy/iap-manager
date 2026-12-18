@@ -398,18 +398,25 @@ export default function App() {
     setSubmitting(true);
     setBanner(null);
     try {
-      const nextManagers = Array.from(
-        new Set([...accessData.managers, newManagerInput.trim().toLowerCase()])
-      );
-      await apiFetch(`/api/services/${encodeURIComponent(selectedService)}/managers`, {
+      const addedManager = newManagerInput.trim().toLowerCase();
+      const nextManagers = Array.from(new Set([...accessData.managers, addedManager]));
+      const res = await apiFetch(`/api/services/${encodeURIComponent(selectedService)}/managers`, {
         method: 'PUT',
         body: JSON.stringify({ managers: nextManagers }),
       });
+      const warnings: string[] = Array.isArray(res?.sync_warnings) ? res.sync_warnings : [];
       setNewManagerInput('');
-      setBanner({
-        type: 'success',
-        text: `Designated ${newManagerInput.trim().toLowerCase()} as a Service Manager for ${selectedService}`,
-      });
+      if (warnings.length > 0) {
+        setBanner({
+          type: 'error',
+          text: `Designated ${addedManager} as a Service Manager for ${selectedService}, but IAM sync had warnings: ${warnings.join(' ')}`,
+        });
+      } else {
+        setBanner({
+          type: 'success',
+          text: `Designated ${addedManager} as a Service Manager for ${selectedService}`,
+        });
+      }
       await Promise.all([loadBootstrap(), loadServiceAccess(selectedService)]);
     } catch (err: any) {
       setBanner({ type: 'error', text: err.message });
@@ -424,14 +431,22 @@ export default function App() {
     setBanner(null);
     try {
       const nextManagers = accessData.managers.filter((m) => m !== managerEmail);
-      await apiFetch(`/api/services/${encodeURIComponent(selectedService)}/managers`, {
+      const res = await apiFetch(`/api/services/${encodeURIComponent(selectedService)}/managers`, {
         method: 'PUT',
         body: JSON.stringify({ managers: nextManagers }),
       });
-      setBanner({
-        type: 'success',
-        text: `Removed ${managerEmail} from Service Managers for ${selectedService}`,
-      });
+      const warnings: string[] = Array.isArray(res?.sync_warnings) ? res.sync_warnings : [];
+      if (warnings.length > 0) {
+        setBanner({
+          type: 'error',
+          text: `Removed ${managerEmail} from Service Managers for ${selectedService}, but IAM sync had warnings: ${warnings.join(' ')}`,
+        });
+      } else {
+        setBanner({
+          type: 'success',
+          text: `Removed ${managerEmail} from Service Managers for ${selectedService}`,
+        });
+      }
       await Promise.all([loadBootstrap(), loadServiceAccess(selectedService)]);
     } catch (err: any) {
       setBanner({ type: 'error', text: err.message });
@@ -457,7 +472,7 @@ export default function App() {
     setSubmitting(true);
     setBanner(null);
     try {
-      await apiFetch('/api/services', {
+      const res = await apiFetch('/api/services', {
         method: 'POST',
         body: JSON.stringify({
           name: item.name,
@@ -466,11 +481,19 @@ export default function App() {
           managers: [],
         }),
       });
+      const warnings: string[] = Array.isArray(res?.sync_warnings) ? res.sync_warnings : [];
       setShowEnrollModal(false);
-      setBanner({
-        type: 'success',
-        text: `Enrolled '${item.name}' into IAP Manager (managed solely by ${me?.real_email} by default).`,
-      });
+      if (warnings.length > 0) {
+        setBanner({
+          type: 'error',
+          text: `Enrolled '${item.name}' into IAP Manager, but IAM sync had warnings: ${warnings.join(' ')}`,
+        });
+      } else {
+        setBanner({
+          type: 'success',
+          text: `Enrolled '${item.name}' into IAP Manager (managed solely by ${me?.real_email} by default).`,
+        });
+      }
       await loadBootstrap();
       setSelectedService(item.name);
     } catch (err: any) {
@@ -1090,17 +1113,27 @@ export default function App() {
                                               const nextManagers = Array.from(
                                                 new Set([...accessData.managers, p.email.toLowerCase()])
                                               );
-                                              await apiFetch(
+                                              const res = await apiFetch(
                                                 `/api/services/${encodeURIComponent(activeServiceMeta.name)}/managers`,
                                                 {
                                                   method: 'PUT',
                                                   body: JSON.stringify({ managers: nextManagers }),
                                                 }
                                               );
-                                              setBanner({
-                                                type: 'success',
-                                                text: `Promoted ${p.email} to Service Manager for ${activeServiceMeta.name} (and granted login access to iap-manager).`,
-                                              });
+                                              const warnings: string[] = Array.isArray(res?.sync_warnings)
+                                                ? res.sync_warnings
+                                                : [];
+                                              if (warnings.length > 0) {
+                                                setBanner({
+                                                  type: 'error',
+                                                  text: `Promoted ${p.email} to Service Manager for ${activeServiceMeta.name}, but IAM sync had warnings: ${warnings.join(' ')}`,
+                                                });
+                                              } else {
+                                                setBanner({
+                                                  type: 'success',
+                                                  text: `Promoted ${p.email} to Service Manager for ${activeServiceMeta.name} (and granted login access to iap-manager).`,
+                                                });
+                                              }
                                               await Promise.all([
                                                 loadBootstrap(),
                                                 loadServiceAccess(activeServiceMeta.name),
