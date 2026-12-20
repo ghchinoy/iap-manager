@@ -35,6 +35,8 @@ import {
   ChevronDown,
   ChevronRight,
 } from 'lucide-react';
+import { FormField } from './components/FormField';
+import { IconButton } from './components/IconButton';
 
 interface MeResponse {
   email: string;
@@ -701,8 +703,10 @@ export default function App() {
         <div className="topbar-controls">
           {me?.real_super_admin && (
             <div className="impersonate-bar" title="Super Admin tool: preview exact permissions as another user">
-              <Eye size={14} />
-              <span>View as:</span>
+              <Eye size={14} aria-hidden="true" />
+              <label htmlFor="view-as-select" className="impersonate-label">
+                View as:
+              </label>
               <select
                 id="view-as-select"
                 className="impersonate-select"
@@ -803,12 +807,12 @@ export default function App() {
           {banner && (
             <div className={`banner ${banner.type}`} style={{ alignItems: 'flex-start', gap: '12px' }}>
               {renderBannerContent(banner)}
-              <button
+              <IconButton
+                ariaLabel="Dismiss alert"
+                className="banner-dismiss-btn"
+                icon={<X size={14} />}
                 onClick={() => setBanner(null)}
-                style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'inherit', flexShrink: 0, padding: '2px' }}
-              >
-                <X size={16} />
-              </button>
+              />
             </div>
           )}
 
@@ -1048,15 +1052,19 @@ export default function App() {
 
                 <div className="card-body">
                   <form className="add-form" onSubmit={handleGrantAccess}>
-                    <input
-                      id="grant-access-input"
-                      type="text"
-                      className="input-text"
-                      placeholder="Add principals: e.g. alice@example.com, group:team@example.com, domain:example.com, serviceAccount:bot@proj.iam.gserviceaccount.com"
-                      value={newPrincipalInput}
-                      onChange={(e) => setNewPrincipalInput(e.target.value)}
-                      disabled={submitting}
-                    />
+                    <FormField id="grant-access-input" label="Grant IAP access">
+                      {(controlId) => (
+                        <input
+                          id={controlId}
+                          type="text"
+                          className="input-text"
+                          placeholder="e.g. alice@example.com, group:team@example.com, domain:example.com, serviceAccount:bot@proj.iam.gserviceaccount.com"
+                          value={newPrincipalInput}
+                          onChange={(e) => setNewPrincipalInput(e.target.value)}
+                          disabled={submitting}
+                        />
+                      )}
+                    </FormField>
                     <button
                       id="grant-access-submit-btn"
                       type="submit"
@@ -1068,21 +1076,28 @@ export default function App() {
                     </button>
                   </form>
 
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '12px' }}>
-                    <Search size={15} color="#64748b" />
-                    <input
-                      type="text"
-                      className="input-text"
-                      style={{ padding: '6px 10px', fontSize: '12.5px', flex: 1 }}
-                      placeholder="Filter current IAP principals by email or @domain..."
-                      value={principalFilter}
-                      onChange={(e) => setPrincipalFilter(e.target.value)}
-                    />
+                  <div className="filter-row">
+                    <FormField label="Filter principals">
+                      {(controlId) => (
+                        <div className="filter-input-wrap">
+                          <Search size={15} color="#64748b" aria-hidden="true" style={{ flexShrink: 0 }} />
+                          <input
+                            id={controlId}
+                            type="text"
+                            className="input-text"
+                            style={{ padding: '6px 10px', fontSize: '12.5px' }}
+                            placeholder="Filter current IAP principals by email or @domain..."
+                            value={principalFilter}
+                            onChange={(e) => setPrincipalFilter(e.target.value)}
+                          />
+                        </div>
+                      )}
+                    </FormField>
                     {groupedPrincipals.length > 0 && (
                       <button
                         type="button"
                         className="btn btn-secondary"
-                        style={{ padding: '5px 10px', fontSize: '12px', whiteSpace: 'nowrap' }}
+                        style={{ padding: '6px 10px', fontSize: '12px', whiteSpace: 'nowrap' }}
                         onClick={() => {
                           const allCollapsed = groupedPrincipals.every((g) => collapsedGroups[g.key]);
                           const next: Record<string, boolean> = {};
@@ -1365,15 +1380,19 @@ export default function App() {
                 <div className="card-body">
                   {accessData?.can_edit_managers && (
                     <form className="add-form" onSubmit={handleAddManager}>
-                      <input
-                        id="add-manager-input"
-                        type="text"
-                        className="input-text"
-                        placeholder={`Delegate management to an internal colleague (e.g. colleague@${internalDomain})`}
-                        value={newManagerInput}
-                        onChange={(e) => setNewManagerInput(e.target.value)}
-                        disabled={submitting}
-                      />
+                      <FormField id="add-manager-input" label="Delegate service manager">
+                        {(controlId) => (
+                          <input
+                            id={controlId}
+                            type="text"
+                            className="input-text"
+                            placeholder={`e.g. colleague@${internalDomain}`}
+                            value={newManagerInput}
+                            onChange={(e) => setNewManagerInput(e.target.value)}
+                            disabled={submitting}
+                          />
+                        )}
+                      </FormField>
                       <button
                         id="add-manager-submit-btn"
                         type="submit"
@@ -1396,14 +1415,14 @@ export default function App() {
                             {isSuper ? 'Owner' : 'Delegated'}
                           </span>
                           {accessData?.can_edit_managers && !isSuper && (
-                            <button
+                            <IconButton
                               className="chip-remove"
+                              ariaLabel={`Remove ${mgr} as manager of ${activeServiceMeta.name}`}
                               title={`Remove ${mgr} as manager of ${activeServiceMeta.name}`}
+                              icon={<X size={14} />}
                               onClick={() => handleRemoveManager(mgr)}
                               disabled={submitting}
-                            >
-                              <X size={14} />
-                            </button>
+                            />
                           )}
                         </div>
                       );
@@ -1443,24 +1462,28 @@ export default function App() {
                   visible only to you until you delegate a manager.
                 </p>
               </div>
-              <button
+              <IconButton
+                ariaLabel="Close enroll service dialog"
                 className="btn btn-secondary"
                 style={{ padding: '5px 8px' }}
+                icon={<X size={16} />}
                 onClick={() => setShowEnrollModal(false)}
-              >
-                <X size={16} />
-              </button>
+              />
             </div>
 
             <div className="modal-body">
-              <input
-                type="text"
-                className="input-text"
-                style={{ width: '100%', marginBottom: '14px' }}
-                placeholder={`Search ${catalog.length || ''} Cloud Run services in ${me?.project || 'project'}...`.replace(/\s+/g, ' ')}
-                value={catalogSearch}
-                onChange={(e) => setCatalogSearch(e.target.value)}
-              />
+              <FormField label="Search Cloud Run services" style={{ marginBottom: '14px' }}>
+                {(controlId) => (
+                  <input
+                    id={controlId}
+                    type="text"
+                    className="input-text"
+                    placeholder="Filter by service name..."
+                    value={catalogSearch}
+                    onChange={(e) => setCatalogSearch(e.target.value)}
+                  />
+                )}
+              </FormField>
 
               {loadingCatalog ? (
                 <div style={{ padding: '24px', textAlign: 'center', color: '#64748b' }}>
@@ -1523,13 +1546,13 @@ export default function App() {
                   Target service: <code>{activeServiceMeta.name}</code> ({activeServiceMeta.region})
                 </div>
               </div>
-              <button
+              <IconButton
+                ariaLabel="Close OAuth configuration dialog"
                 className="btn btn-secondary"
                 style={{ padding: '4px 8px' }}
+                icon={<X size={16} />}
                 onClick={closeOAuthModal}
-              >
-                <X size={16} />
-              </button>
+              />
             </div>
             <div className="modal-body">
               <p style={{ fontSize: '13px', color: '#475569', marginTop: 0 }}>
@@ -1541,36 +1564,34 @@ export default function App() {
                 </code>.
               </p>
               <form onSubmit={handleAttachManualOAuth} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-                <div>
-                  <label style={{ display: 'block', fontSize: '12.5px', fontWeight: 600, marginBottom: '4px' }}>
-                    OAuth Client ID
-                  </label>
-                  <input
-                    type="text"
-                    className="input-text"
-                    style={{ width: '100%' }}
-                    placeholder="123456789-xxxx.apps.googleusercontent.com"
-                    value={oauthClientId}
-                    onChange={(e) => setOAuthClientId(e.target.value)}
-                    required
-                    disabled={submitting}
-                  />
-                </div>
-                <div>
-                  <label style={{ display: 'block', fontSize: '12.5px', fontWeight: 600, marginBottom: '4px' }}>
-                    OAuth Client Secret (write-only)
-                  </label>
-                  <input
-                    type="password"
-                    className="input-text"
-                    style={{ width: '100%' }}
-                    placeholder="GOCSPX-..."
-                    value={oauthClientSecret}
-                    onChange={(e) => setOAuthClientSecret(e.target.value)}
-                    required
-                    disabled={submitting}
-                  />
-                </div>
+                <FormField label="OAuth Client ID">
+                  {(controlId) => (
+                    <input
+                      id={controlId}
+                      type="text"
+                      className="input-text"
+                      placeholder="123456789-xxxx.apps.googleusercontent.com"
+                      value={oauthClientId}
+                      onChange={(e) => setOAuthClientId(e.target.value)}
+                      required
+                      disabled={submitting}
+                    />
+                  )}
+                </FormField>
+                <FormField label="OAuth Client Secret (write-only)">
+                  {(controlId) => (
+                    <input
+                      id={controlId}
+                      type="password"
+                      className="input-text"
+                      placeholder="GOCSPX-..."
+                      value={oauthClientSecret}
+                      onChange={(e) => setOAuthClientSecret(e.target.value)}
+                      required
+                      disabled={submitting}
+                    />
+                  )}
+                </FormField>
                 <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '4px' }}>
                   <button
                     type="button"
