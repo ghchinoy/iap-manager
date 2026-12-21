@@ -47,6 +47,7 @@ interface MeResponse {
   project_number: string;
   region: string;
   internal_domain: string;
+  version?: string;
   super_admins: string[];
   protected_services?: string[];
   has_project_oauth_secrets?: boolean;
@@ -799,6 +800,11 @@ export default function App() {
                 Audit Trail
               </div>
             </button>
+            {me?.version && (
+              <div className="sidebar-version" title={`Cloud Run IAP Access Manager v${me.version}`}>
+                v{me.version}
+              </div>
+            )}
           </div>
         </aside>
 

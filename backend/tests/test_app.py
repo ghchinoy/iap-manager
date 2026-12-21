@@ -28,6 +28,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi.testclient import TestClient
 
+import backend
 from backend import auth, config, gcp, main, store
 
 _REAL_MUTATE_IAP_ACCESSORS = gcp.mutate_iap_accessors
@@ -779,10 +780,11 @@ def test_get_me_exposes_internal_domain_and_manager_validation_uses_it(
     client = TestClient(main.app)
     _enroll_demo_app(client)
 
-    # /api/me returns configured internal_domain (example.com from fixture)
+    # /api/me returns configured internal_domain and lockstep application version
     me_res = client.get("/api/me", headers=_as("admin@example.com"))
     assert me_res.status_code == 200
     assert me_res.json()["internal_domain"] == "example.com"
+    assert me_res.json()["version"] == backend.__version__
 
     # Non-user principal returns 422 referencing colleague@example.com
     invalid_res = client.put(

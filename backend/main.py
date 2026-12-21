@@ -213,6 +213,7 @@ def get_me(caller: Caller = Depends(current_caller)) -> dict[str, Any]:
         "project_number": cfg.project_number,
         "region": cfg.region,
         "internal_domain": cfg.internal_domain,
+        "version": __version__,
         "super_admins": sorted(cfg.super_admins) if is_real_admin else [],
         "protected_services": sorted(cfg.protected_services) if is_real_admin else [],
         "has_project_oauth_secrets": cfg.has_project_oauth_secrets,
