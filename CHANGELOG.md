@@ -8,6 +8,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-20
+
+### Security
+- Revoked stale `roles/iap.httpsResourceAccessor` login access on `iap-manager` during service unenrollment (`DELETE /api/services/{service_name}`) for managers who no longer manage any enrolled service, computing removed managers atomically under `_LOCK` and surfacing any partial IAM sync failures via `sync_warnings` (#29).
+- Cleared write-only `oauthClientSecret` state on Custom OAuth modal close (backdrop, `X`, and `Cancel`) and in `finally` after failed submissions so client secrets are never retained in React state (#28).
+
+### Added
+- Shared accessible `FormField` and `IconButton` React primitives (`frontend/src/components/`) enforcing persistent `<label htmlFor>` pairing, compile-time non-empty `ariaLabel` props, and `:focus-visible` rings across all controls and dialogs for WCAG 2.2 Level A & AA compliance (#30).
+- React `ErrorBoundary` wrapping `<App />` (`frontend/src/ErrorBoundary.tsx`) to catch unexpected UI render errors and present a recovery card with a `Reload` action (#28).
+
+### Fixed
+- Eliminated async loader race conditions and spurious HTTP 403 banners when switching services or `View As` impersonation by adding `AbortController` cancellation, per-loader sequence refs, `bootstrappedImpersonateEmail` gating, and stale-service mutation guards in `frontend/src/App.tsx` (#28).
+- Fixed Custom OAuth modal styling (`.modal-panel` / `.card-header`), Redirect URI wrapping, and `apiFetch` error handling on invalid non-204 2xx JSON responses (#28).
+
 ## [0.2.1] - 2026-12-18
 
 ### Security
@@ -73,7 +87,8 @@ _Initial public release._
 - Hardened multi-stage `Dockerfile` with OS package security upgrades (`apt-get upgrade -y`), deterministic `npm ci` builds, non-root runtime user, and separated development test dependencies (`requirements-dev.txt`).
 - Excluded local agent and issue-tracker state directories from `.gitignore` and `.gcloudignore`.
 
-[Unreleased]: https://github.com/ghchinoy/iap-manager/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/ghchinoy/iap-manager/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/ghchinoy/iap-manager/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/ghchinoy/iap-manager/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/ghchinoy/iap-manager/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/ghchinoy/iap-manager/compare/v0.1.0...v0.1.1
