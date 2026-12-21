@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useState, useCallback, useRef } from 'react';
 import {
   AlertTriangle,
   KeyRound,
@@ -117,6 +117,13 @@ interface AuditEntry {
 const USER_DOES_NOT_EXIST_RE = /User\s+([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})\s+does not exist/i;
 const GROUP_DOES_NOT_EXIST_RE = /Group\s+([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})\s+does not exist/i;
 
+function isAbortError(err: unknown): boolean {
+  return (
+    (err instanceof DOMException || err instanceof Error) &&
+    err.name === 'AbortError'
+  );
+}
+
 function renderBannerContent(banner: { type: 'error' | 'success'; text: string }) {
   if (banner.type === 'error') {
     const userMatch = banner.text.match(USER_DOES_NOT_EXIST_RE);
@@ -208,10 +215,20 @@ export default function App() {
   const [oauthClientId, setOAuthClientId] = useState('');
   const [oauthClientSecret, setOAuthClientSecret] = useState('');
 
+  const closeOAuthModal = useCallback(() => {
+    setOAuthClientSecret('');
+    setShowOAuthModal(false);
+  }, []);
+
   // Status & feedback
   const [loadingAccess, setLoadingAccess] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [banner, setBanner] = useState<{ type: 'error' | 'success'; text: string } | null>(null);
+  const [bootstrappedImpersonateEmail, setBootstrappedImpersonateEmail] = useState<string | null>(null);
+
+  const bootstrapReqSeqRef = useRef(0);
+  const accessReqSeqRef = useRef(0);
+  const auditReqSeqRef = useRef(0);
 
   const handleAttachProjectOAuth = async () => {
     if (!selectedService) return;
@@ -264,6 +281,7 @@ export default function App() {
     } catch (err: unknown) {
       setBanner({ type: 'error', text: err instanceof Error ? err.message : String(err) });
     } finally {
+      setOAuthClientSecret('');
       setSubmitting(false);
     }
   };
@@ -276,75 +294,122 @@ export default function App() {
         headers.set('X-Impersonate-User', impersonateEmail);
       }
       const res = await fetch(path, { ...init, headers });
-      const data = await res.json().catch(() => ({}));
+      if (res.status === 204) {
+        return {};
+      }
+      let data: any = null;
+      let parseError: unknown = null;
+      try {
+        data = await res.json();
+      } catch (err) {
+        parseError = err;
+      }
       if (!res.ok) {
-        throw new Error(data.detail || `Request failed (${res.status})`);
+        throw new Error(data?.detail || `Request failed (${res.status})`);
+      }
+      if (parseError !== null) {
+        throw new Error(`Invalid JSON response from server (${res.status})`);
       }
       return data;
     },
     [impersonateEmail]
   );
 
-  const loadBootstrap = useCallback(async () => {
-    try {
-      const [meData, svcData] = await Promise.all([
-        apiFetch('/api/me'),
-        apiFetch('/api/services'),
-      ]);
-      setMe(meData);
-      const list: ManagedServiceItem[] = svcData.services || [];
-      setServices(list);
-      if (list.length > 0) {
-        setSelectedService((prev) =>
-          list.some((s) => s.name === prev) ? prev : list[0].name
-        );
-      } else {
-        setSelectedService('');
-        setAccessData(null);
+  const loadBootstrap = useCallback(
+    async (signal?: AbortSignal) => {
+      const reqId = ++bootstrapReqSeqRef.current;
+      try {
+        const [meData, svcData] = await Promise.all([
+          apiFetch('/api/me', { signal }),
+          apiFetch('/api/services', { signal }),
+        ]);
+        if (signal?.aborted || reqId !== bootstrapReqSeqRef.current) return;
+        setMe(meData);
+        const list: ManagedServiceItem[] = svcData.services || [];
+        setServices(list);
+        if (list.length > 0) {
+          setSelectedService((prev) =>
+            list.some((s) => s.name === prev) ? prev : list[0].name
+          );
+        } else {
+          setSelectedService('');
+          setAccessData(null);
+        }
+        setBootstrappedImpersonateEmail(impersonateEmail);
+      } catch (err: unknown) {
+        if (signal?.aborted || isAbortError(err) || reqId !== bootstrapReqSeqRef.current) return;
+        setBanner({ type: 'error', text: err instanceof Error ? err.message : String(err) });
       }
-    } catch (err: any) {
-      setBanner({ type: 'error', text: err.message });
-    }
-  }, [apiFetch]);
+    },
+    [apiFetch, impersonateEmail]
+  );
 
   const loadServiceAccess = useCallback(
-    async (serviceName: string) => {
+    async (serviceName: string, signal?: AbortSignal) => {
       if (!serviceName) return;
+      const reqId = ++accessReqSeqRef.current;
       setLoadingAccess(true);
       try {
-        const data = await apiFetch(`/api/services/${encodeURIComponent(serviceName)}/access`);
+        const data = await apiFetch(
+          `/api/services/${encodeURIComponent(serviceName)}/access`,
+          { signal }
+        );
+        if (signal?.aborted || reqId !== accessReqSeqRef.current) return;
         setAccessData(data);
-      } catch (err: any) {
-        setBanner({ type: 'error', text: err.message });
+      } catch (err: unknown) {
+        if (signal?.aborted || isAbortError(err) || reqId !== accessReqSeqRef.current) return;
+        setBanner({ type: 'error', text: err instanceof Error ? err.message : String(err) });
       } finally {
-        setLoadingAccess(false);
+        if (reqId === accessReqSeqRef.current) {
+          setLoadingAccess(false);
+        }
       }
     },
     [apiFetch]
   );
 
-  const loadAudit = useCallback(async () => {
-    try {
-      const data = await apiFetch('/api/audit');
-      setAuditEntries(data.entries || []);
-    } catch (err: any) {
-      setBanner({ type: 'error', text: err.message });
-    }
-  }, [apiFetch]);
+  const loadAudit = useCallback(
+    async (signal?: AbortSignal) => {
+      const reqId = ++auditReqSeqRef.current;
+      try {
+        const data = await apiFetch('/api/audit', { signal });
+        if (signal?.aborted || reqId !== auditReqSeqRef.current) return;
+        setAuditEntries(data.entries || []);
+      } catch (err: unknown) {
+        if (signal?.aborted || isAbortError(err) || reqId !== auditReqSeqRef.current) return;
+        setBanner({ type: 'error', text: err instanceof Error ? err.message : String(err) });
+      }
+    },
+    [apiFetch]
+  );
 
   useEffect(() => {
-    loadBootstrap();
+    setAccessData(null);
+  }, [selectedService, impersonateEmail]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void loadBootstrap(controller.signal);
+    return () => controller.abort();
   }, [loadBootstrap]);
 
   useEffect(() => {
-    if (selectedService && activeTab === 'services') {
-      loadServiceAccess(selectedService);
+    if (
+      selectedService &&
+      activeTab === 'services' &&
+      bootstrappedImpersonateEmail === impersonateEmail
+    ) {
+      const controller = new AbortController();
+      void loadServiceAccess(selectedService, controller.signal);
+      return () => controller.abort();
     }
-  }, [selectedService, activeTab, loadServiceAccess]);
+  }, [selectedService, activeTab, bootstrappedImpersonateEmail, impersonateEmail, loadServiceAccess]);
 
   useEffect(() => {
     if (activeTab === 'audit') {
-      loadAudit();
+      const controller = new AbortController();
+      void loadAudit(controller.signal);
+      return () => controller.abort();
     }
   }, [activeTab, loadAudit]);
 
@@ -358,10 +423,14 @@ export default function App() {
         method: 'POST',
         body: JSON.stringify({ members: [newPrincipalInput] }),
       });
+      const added: string[] = Array.isArray(res?.added) ? res.added : [];
       setNewPrincipalInput('');
       setBanner({
         type: 'success',
-        text: `Granted IAP access on ${selectedService} to ${res.added.join(', ')}`,
+        text:
+          added.length > 0
+            ? `Granted IAP access on ${selectedService} to ${added.join(', ')}`
+            : `Updated IAP access on ${selectedService}.`,
       });
       await loadServiceAccess(selectedService);
     } catch (err: any) {
@@ -402,7 +471,14 @@ export default function App() {
 
   const handleAddManager = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedService || !accessData || !newManagerInput.trim()) return;
+    if (
+      !selectedService ||
+      !accessData ||
+      accessData.service !== selectedService ||
+      !newManagerInput.trim()
+    ) {
+      return;
+    }
     setSubmitting(true);
     setBanner(null);
     try {
@@ -434,7 +510,7 @@ export default function App() {
   };
 
   const handleRemoveManager = async (managerEmail: string) => {
-    if (!selectedService || !accessData) return;
+    if (!selectedService || !accessData || accessData.service !== selectedService) return;
     setSubmitting(true);
     setBanner(null);
     try {
@@ -532,9 +608,14 @@ export default function App() {
 
   const internalDomain = me?.internal_domain || 'example.com';
   const activeServiceMeta = services.find((s) => s.name === selectedService);
-  const filteredPrincipals = (accessData?.principals || []).filter((p) =>
-    p.member.toLowerCase().includes(principalFilter.toLowerCase()) ||
-    (p.domain || '').toLowerCase().includes(principalFilter.toLowerCase())
+  const filteredPrincipals = React.useMemo(
+    () =>
+      (accessData?.principals || []).filter(
+        (p) =>
+          p.member.toLowerCase().includes(principalFilter.toLowerCase()) ||
+          (p.domain || '').toLowerCase().includes(principalFilter.toLowerCase())
+      ),
+    [accessData?.principals, principalFilter]
   );
 
   // Group principals: Special/Public warning section first, then Internal (@<internalDomain>), then External domains grouped by @domain
@@ -626,7 +707,10 @@ export default function App() {
                 id="view-as-select"
                 className="impersonate-select"
                 value={impersonateEmail}
-                onChange={(e) => setImpersonateEmail(e.target.value)}
+                onChange={(e) => {
+                  setAccessData(null);
+                  setImpersonateEmail(e.target.value);
+                }}
               >
                 <option value="">{me.real_email} (Super Admin)</option>
                 {me.known_managers
@@ -681,6 +765,9 @@ export default function App() {
                 }`}
                 onClick={() => {
                   setActiveTab('services');
+                  if (svc.name !== selectedService) {
+                    setAccessData(null);
+                  }
                   setSelectedService(svc.name);
                 }}
               >
@@ -737,7 +824,7 @@ export default function App() {
                     Every access grant, revocation, and service manager change is recorded.
                   </p>
                 </div>
-                <button className="btn btn-secondary" onClick={loadAudit}>
+                <button className="btn btn-secondary" onClick={() => void loadAudit()}>
                   <RefreshCw size={14} />
                   Refresh
                 </button>
@@ -1155,7 +1242,13 @@ export default function App() {
                                           style={{ padding: '5px 10px', fontSize: '12px' }}
                                           title={`Promote ${p.email} to Service Manager for ${activeServiceMeta.name} (also grants login access to iap-manager)`}
                                           onClick={async () => {
-                                            if (!accessData) return;
+                                            if (
+                                              !accessData ||
+                                              accessData.service !== selectedService ||
+                                              accessData.service !== activeServiceMeta.name
+                                            ) {
+                                              return;
+                                            }
                                             setSubmitting(true);
                                             setBanner(null);
                                             try {
@@ -1295,7 +1388,7 @@ export default function App() {
 
                   <div className="manager-grid">
                     {(accessData?.managers || activeServiceMeta.managers).map((mgr) => {
-                      const isSuper = me?.super_admins.includes(mgr);
+                      const isSuper = Boolean(me?.super_admins?.includes(mgr));
                       return (
                         <div key={mgr} className="manager-chip">
                           <span>{mgr}</span>
@@ -1418,9 +1511,9 @@ export default function App() {
 
       {/* Custom OAuth Client Modal (Super Admin Only, Write-Only) */}
       {showOAuthModal && activeServiceMeta && (
-        <div className="modal-backdrop" onClick={() => setShowOAuthModal(false)}>
-          <div className="modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: '540px' }}>
-            <div className="modal-header">
+        <div className="modal-backdrop" onClick={closeOAuthModal}>
+          <div className="modal-panel" onClick={(e) => e.stopPropagation()} style={{ maxWidth: '540px' }}>
+            <div className="card-header">
               <div>
                 <h3 style={{ margin: 0, fontSize: '16px', display: 'flex', alignItems: 'center', gap: '8px' }}>
                   <KeyRound size={17} />
@@ -1433,7 +1526,7 @@ export default function App() {
               <button
                 className="btn btn-secondary"
                 style={{ padding: '4px 8px' }}
-                onClick={() => setShowOAuthModal(false)}
+                onClick={closeOAuthModal}
               >
                 <X size={16} />
               </button>
@@ -1443,7 +1536,9 @@ export default function App() {
                 Credentials are sent directly to Google Cloud IAP (<code>:iapSettings</code>) and are{' '}
                 <strong>never logged or persisted</strong> by <code>iap-manager</code>. Ensure your Web OAuth client
                 includes the Authorized Redirect URI{' '}
-                <code>https://iap.googleapis.com/v1/oauth/clientIds/&lt;CLIENT_ID&gt;:handleRedirect</code>.
+                <code style={{ wordBreak: 'break-all' }}>
+                  https://iap.googleapis.com/v1/oauth/clientIds/&lt;CLIENT_ID&gt;:handleRedirect
+                </code>.
               </p>
               <form onSubmit={handleAttachManualOAuth} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
                 <div>
@@ -1480,7 +1575,7 @@ export default function App() {
                   <button
                     type="button"
                     className="btn btn-secondary"
-                    onClick={() => setShowOAuthModal(false)}
+                    onClick={closeOAuthModal}
                     disabled={submitting}
                   >
                     Cancel
