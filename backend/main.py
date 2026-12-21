@@ -399,9 +399,16 @@ def unenroll_service(
             detail=f"{service_name} is marked as a protected service and cannot be unenrolled.",
         )
     removed = store.remove_service(service_name, actor=caller.real_email)
-    if not removed:
+    if removed is None:
         raise HTTPException(status_code=404, detail="Service not found.")
-    return {"removed": service_name}
+    target_region, previous_managers = removed
+    sync_warnings = _sync_manager_access_to_self_app(
+        target_service=service_name,
+        target_region=target_region,
+        new_managers=[],
+        removed_managers=previous_managers,
+    )
+    return {"removed": service_name, "sync_warnings": sync_warnings}
 
 
 @app.get("/api/services/{service_name}/access")

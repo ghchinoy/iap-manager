@@ -228,14 +228,22 @@ class StateStore:
             self._save_raw(raw)
             return svc, previous_managers
 
-    def remove_service(self, name: str, actor: str) -> bool:
-        """Remove an enrolled service from the catalog and record an audit entry."""
+    def remove_service(self, name: str, actor: str) -> tuple[str, list[str]] | None:
+        """Remove an enrolled service from the catalog and record an audit entry.
+
+        Returns a tuple of ``(region, previous_managers)`` computed atomically
+        under the store lock, or ``None`` if the service is not enrolled.
+        """
         with _LOCK:
             raw = self._load_raw()
             services = raw.get("services", {})
             if name not in services:
-                return False
-            del services[name]
+                return None
+            existing = services.pop(name)
+            region = str(existing.get("region") or config.get_settings().region)
+            previous_managers = sorted(
+                {m.strip().lower() for m in existing.get("managers", []) if m.strip()}
+            )
             self._append_audit_unlocked(
                 raw,
                 actor=actor,
@@ -245,7 +253,7 @@ class StateStore:
                 detail="Removed service from IAP Manager catalog",
             )
             self._save_raw(raw)
-            return True
+            return region, previous_managers
 
     def record_audit(
         self,

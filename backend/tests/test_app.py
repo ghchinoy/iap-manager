@@ -1348,3 +1348,103 @@ def test_require_super_admin_403_does_not_leak_admin_emails() -> None:
         detail = res.json()["detail"]
         assert "admin@example.com" not in detail
         assert "Super Admin" in detail
+
+
+def test_unenroll_service_revokes_stale_manager_access_and_keeps_active_managers() -> None:
+    client = TestClient(main.app)
+    _enroll_demo_app(client)
+
+    # Enroll a second service managed by both manager@example.com and co-manager@example.com
+    res_enroll = client.post(
+        "/api/services",
+        json={
+            "name": "analytics-app",
+            "region": "us-central1",
+            "description": "Analytics Application",
+            "managers": ["manager@example.com", "co-manager@example.com"],
+        },
+        headers=_as("admin@example.com"),
+    )
+    assert res_enroll.status_code == 200
+
+    self_before = gcp.get_iap_accessors("iap-manager")["members"]
+    assert "user:admin@example.com" in self_before
+    assert "user:manager@example.com" in self_before
+    assert "user:co-manager@example.com" in self_before
+
+    # Unenroll analytics-app: co-manager@example.com has no remaining services and is revoked,
+    # while manager@example.com (still managing demo-app) and admin@example.com (Super Admin) remain.
+    res_first = client.delete("/api/services/analytics-app", headers=_as("admin@example.com"))
+    assert res_first.status_code == 200
+    assert res_first.json() == {"removed": "analytics-app", "sync_warnings": []}
+
+    self_after_first = gcp.get_iap_accessors("iap-manager")["members"]
+    assert "user:co-manager@example.com" not in self_after_first
+    assert "user:manager@example.com" in self_after_first
+    assert "user:admin@example.com" in self_after_first
+
+    # Unenroll demo-app: manager@example.com now has zero remaining services and is revoked,
+    # while Super Admin admin@example.com retains access.
+    res_second = client.delete("/api/services/demo-app", headers=_as("admin@example.com"))
+    assert res_second.status_code == 200
+    assert res_second.json() == {"removed": "demo-app", "sync_warnings": []}
+
+    self_after_second = gcp.get_iap_accessors("iap-manager")["members"]
+    assert "user:manager@example.com" not in self_after_second
+    assert "user:admin@example.com" in self_after_second
+
+
+def test_unenroll_unknown_service_returns_404_and_skips_iam_sync(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = TestClient(main.app)
+    mutate_calls: list[str] = []
+
+    def tracking_mutate(
+        service_name: str,
+        region: str | None = None,
+        add_members: Sequence[str] | None = None,
+        remove_members: Sequence[str] | None = None,
+    ) -> list[str]:
+        del region, add_members, remove_members
+        mutate_calls.append(service_name)
+        return []
+
+    monkeypatch.setattr(gcp, "mutate_iap_accessors", tracking_mutate)
+
+    res = client.delete("/api/services/nonexistent-app", headers=_as("admin@example.com"))
+    assert res.status_code == 404
+    assert mutate_calls == []
+
+
+def test_unenroll_service_surfaces_sync_warnings_on_iam_revocation_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client = TestClient(main.app)
+    _enroll_demo_app(client)
+
+    def failing_revoke(
+        service_name: str,
+        region: str | None = None,
+        add_members: Sequence[str] | None = None,
+        remove_members: Sequence[str] | None = None,
+    ) -> list[str]:
+        del region, add_members
+        if service_name == "iap-manager" and remove_members:
+            raise RuntimeError("self IAM revocation denied")
+        return []
+
+    monkeypatch.setattr(gcp, "mutate_iap_accessors", failing_revoke)
+
+    with caplog.at_level("WARNING", logger=main.log.name):
+        res = client.delete("/api/services/demo-app", headers=_as("admin@example.com"))
+
+    assert res.status_code == 200
+    body = res.json()
+    assert body["removed"] == "demo-app"
+    assert len(body["sync_warnings"]) == 1
+    assert "iap-manager" in body["sync_warnings"][0]
+    assert "self IAM revocation denied" in body["sync_warnings"][0]
+    assert any("self IAM revocation denied" in r.message for r in caplog.records)
+    assert store.store.get_service("demo-app") is None
